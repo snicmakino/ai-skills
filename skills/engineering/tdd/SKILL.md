@@ -86,6 +86,10 @@ Rules:
 - Don't anticipate future tests
 - Keep tests focused on observable behavior
 
+**Minimal ≠ fake-it-then-triangulate.** "Minimal" means no speculative features, not the smallest possible keystroke. If the correct implementation is obvious, write it directly - you don't need to hardcode a return value and then triangulate it into generality step by step.
+
+**Guard against overfitting.** When a single test could be satisfied by hardcoding the expected value, add representative inputs through the public interface so the implementation is forced to generalise. Triangulate at the interface, not by reaching into internals.
+
 ### 4. Refactor
 
 After all tests pass, look for [refactor candidates](refactoring.md):
