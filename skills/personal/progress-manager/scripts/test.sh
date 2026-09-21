@@ -1,0 +1,497 @@
+#!/usr/bin/env bash
+# scripts/ のテスト。gh と claude を PATH 上のスタブに差し替えて、スクリプトを外から叩く。
+# 使い方: ./test.sh [テスト名の一部]
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+FILTER="${1:-}"
+PASS=0 FAIL=0
+
+setup() {
+  T="$(mktemp -d)"
+  mkdir -p "$T/bin" "$T/fix" "$T/state" "$T/repo"
+  export FIX="$T/fix" PM_STATE_DIR="$T/state"
+  cat > "$T/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "gh $*" >> "$FIX/gh.log"
+case "$1 $2" in
+  "pr view")
+    case "$*" in
+      *"-q .body"*) cat "$FIX/body" ;;
+      *) cat "$FIX/pr.json" ;;
+    esac ;;
+  "pr edit")
+    while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$FIX/body"; shift; done ;;
+  "pr list") cat "$FIX/prs.json" ;;
+  "issue view") cat "$FIX/issue.json" ;;
+  "repo view") echo "acme/shop" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac
+EOF
+  chmod +x "$T/bin/gh"
+  PATH="$T/bin:$PATH"
+}
+
+teardown() { rm -rf "$T"; }
+
+assert_eq() { # $1 期待, $2 実際, $3 説明
+  if [ "$1" != "$2" ]; then
+    echo "    NG: $3"; diff <(echo "$1") <(echo "$2") | sed 's/^/      /'; return 1
+  fi
+}
+assert_contains() { # $1 全体, $2 含むべき文字列, $3 説明
+  case "$1" in *"$2"*) ;; *) echo "    NG: $3"; echo "      「$2」が無い:"; echo "$1" | sed 's/^/      /'; return 1 ;; esac
+}
+
+run_test() {
+  local name="$1"
+  [ -n "$FILTER" ] && [[ "$name" != *"$FILTER"* ]] && return
+  local saved_path="$PATH"
+  setup
+  # if の条件の中では set -e が効かないので、素のサブシェルで走らせて終了コードを見る。
+  ( set -e; "$name" ); local rc=$?
+  if [ "$rc" -eq 0 ]; then PASS=$((PASS+1)); echo "ok   $name"; else FAIL=$((FAIL+1)); echo "FAIL $name"; fi
+  teardown
+  PATH="$saved_path"
+}
+
+# --- pr-review-log.sh --------------------------------------------------------
+
+test_log_inserts_block_before_closes() {
+  printf '概要です。\n\nCloses #12\n' > "$FIX/body"
+  printf -- '- 1 回目: 判定 マージ可\n' > "$T/entry.md"
+  "$HERE/pr-review-log.sh" 34 "$T/entry.md"
+  expected='概要です。
+
+## レビューの経過
+<!-- progress-manager:review:start -->
+- 1 回目: 判定 マージ可
+<!-- progress-manager:review:end -->
+
+Closes #12'
+  assert_eq "$expected" "$(cat "$FIX/body")" "Closes の前に見出しつきのブロックが入る"
+}
+
+test_log_appends_to_existing_block() {
+  printf '概要です。\n\nCloses #12\n' > "$FIX/body"
+  printf -- '- 1 回目: 要修正 2\n' > "$T/e1.md"
+  printf -- '- 2 回目: 要修正 0\n  - 申し送り: なし\n' > "$T/e2.md"
+  "$HERE/pr-review-log.sh" 34 "$T/e1.md"
+  "$HERE/pr-review-log.sh" 34 "$T/e2.md"
+  expected='概要です。
+
+## レビューの経過
+<!-- progress-manager:review:start -->
+- 1 回目: 要修正 2
+- 2 回目: 要修正 0
+  - 申し送り: なし
+<!-- progress-manager:review:end -->
+
+Closes #12'
+  assert_eq "$expected" "$(cat "$FIX/body")" "2 回目は同じブロックの末尾に足され、見出しは増えない"
+}
+
+test_log_appends_block_at_end_without_closes() {
+  printf '概要です。\n' > "$FIX/body"
+  printf -- '- 1 回目: 判定 マージ可\n' > "$T/entry.md"
+  "$HERE/pr-review-log.sh" 34 "$T/entry.md"
+  expected='概要です。
+
+## レビューの経過
+<!-- progress-manager:review:start -->
+- 1 回目: 判定 マージ可
+<!-- progress-manager:review:end -->'
+  assert_eq "$expected" "$(cat "$FIX/body")" "Closes が無ければ末尾に足す"
+}
+
+test_log_same_round_and_head_is_recorded_once() {
+  printf '概要です。\n\nCloses #12\n' > "$FIX/body"
+  printf -- '- 1 回目（2026-01-01、fable、段 A、abc1234）\n  - 判定: マージ可\n' > "$T/e1.md"
+  printf -- '- 1 回目（2026-01-02、fable、段 A、abc1234）\n  - 判定: マージ可\n' > "$T/e1-next-day.md"
+  printf -- '- 2 回目（2026-01-02、fable、段 A、def5678）\n  - 判定: マージ可\n' > "$T/e2.md"
+  "$HERE/pr-review-log.sh" 34 "$T/e1.md"
+  "$HERE/pr-review-log.sh" 34 "$T/e1-next-day.md"
+  "$HERE/pr-review-log.sh" 34 "$T/e2.md"
+  assert_eq 1 "$(grep -c '^- 1 回目' "$FIX/body")" "同じ回と同じ先頭の記録は、日付が違っても 1 件"
+  assert_eq 1 "$(grep -c '^- 2 回目' "$FIX/body")" "別の回は足される"
+}
+
+test_log_appends_to_block_in_body_edited_on_web_with_crlf() {
+  printf '概要です。\r\n\r\n## レビューの経過\r\n<!-- progress-manager:review:start -->\r\n- 1 回目（2026-01-01、fable、段 A、abc1234）\r\n<!-- progress-manager:review:end -->\r\n\r\nCloses #12\r\n' > "$FIX/body"
+  printf -- '- 2 回目（2026-01-02、fable、段 A、def5678）\n' > "$T/e2.md"
+  "$HERE/pr-review-log.sh" 34 "$T/e2.md"
+  assert_eq 1 "$(grep -c '## レビューの経過' "$FIX/body")" "見出しは増えない"
+  assert_eq "- 2 回目（2026-01-02、fable、段 A、def5678）" "$(tr -d '\r' < "$FIX/body" | grep -B1 'review:end' | head -1)" "2 回目は、既存のブロックの末尾に入る"
+}
+
+# --- claude-review.sh --------------------------------------------------------
+
+# claude のスタブ。引数と stdin を控え、$FIX/claude.result を result にした JSON を返す。
+stub_claude() {
+  cat > "$T/bin/claude" <<'EOF'
+#!/usr/bin/env bash
+n=$(( $(cat "$FIX/claude.calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FIX/claude.calls"
+echo "$*" > "$FIX/claude.args.$n"
+cat > "$FIX/claude.stdin.$n"
+[ -n "${CLAUDE_STUB_SLEEP:-}" ] && sleep "$CLAUDE_STUB_SLEEP"
+jq -n --rawfile r "$FIX/claude.result" --arg s "sess-$n" '{type:"result", is_error:false, session_id:$s, result:$r}'
+EOF
+  chmod +x "$T/bin/claude"
+}
+
+# PR の head と同じコミットを HEAD に持つ作業ツリーを作る。
+init_repo_and_pr() {
+  git -C "$T/repo" init -q -b feat/12-x
+  git -C "$T/repo" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m first
+  write_pr_json
+  echo '{"comments":[]}' > "$FIX/issue.json"
+  printf '概要です。\n\nCloses #12\n' > "$FIX/body"
+}
+write_pr_json() { # PR_CLOSING と PR_BODY で、紐づけと本文を差し替えられる
+  local default_closing='[{"number":12}]'
+  jq -n --arg oid "$(git -C "$T/repo" rev-parse HEAD)" --argjson closing "${PR_CLOSING:-$default_closing}" --arg body "${PR_BODY:-概要です。}" \
+    '{number:34, title:"feat(x): y (#12)", headRefName:"feat/12-x", headRefOid:$oid, baseRefName:"main",
+      closingIssuesReferences:$closing, body:$body}' > "$FIX/pr.json"
+}
+new_commit() {
+  git -C "$T/repo" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "$1"
+  write_pr_json
+}
+
+REVIEW_RESULT='前置きです。
+<<<FIX_REQUEST>>>
+## 要修正
+1. design.md の図が古い。
+<<<PUBLIC_SUMMARY>>>
+判定: 要修正の解消後にマージ可
+件数: 要修正 1、推奨 0、任意 0
+申し送り: なし
+<<<INTERNAL_NOTES>>>
+実測: スペックの直し漏れ 1 件。'
+
+test_review_first_round_prints_fix_request_and_logs_public_summary() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34)"
+  assert_contains "$out" "design.md の図が古い" "修正依頼が stdout に出る"
+  case "$out" in *"実測:"*) echo "    NG: 内部の記録が stdout に出ている"; return 1 ;; esac
+  body="$(cat "$FIX/body")"
+  assert_contains "$body" "- 1 回目（" "PR 本文に 1 回目の記録が入る"
+  assert_contains "$body" "  - 判定: 要修正の解消後にマージ可" "公開の要約が記録に入る"
+  case "$body" in *"実測:"*) echo "    NG: 内部の記録が PR 本文に出ている"; return 1 ;; esac
+}
+
+test_review_second_round_resumes_the_same_session() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  first_head="$(git -C "$T/repo" rev-parse HEAD)"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  new_commit "fix review findings"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_contains "$(cat "$FIX/claude.args.2")" "--resume sess-1" "1 回目のセッションを続ける"
+  assert_contains "$(cat "$FIX/claude.stdin.2")" "git diff $first_head..HEAD" "前回の先頭からの差分だけを見るよう頼む"
+  assert_contains "$(cat "$FIX/body")" "- 2 回目（" "PR 本文に 2 回目の記録が入る"
+}
+
+test_review_refuses_when_local_head_is_not_the_pr_head() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  git -C "$T/repo" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "not pushed"
+  rc=0; err="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1 >/dev/null)" || rc=$?
+  assert_eq 1 "$rc" "終了コードは 1"
+  assert_contains "$err" "push" "push を促す"
+  assert_eq "" "$(cat "$FIX/claude.calls" 2>/dev/null)" "claude は呼ばれない"
+}
+
+test_review_same_head_returns_previous_result_without_new_review() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34)"
+  assert_contains "$out" "design.md の図が古い" "前の修正依頼がもう一度出る"
+  assert_eq 1 "$(cat "$FIX/claude.calls")" "claude は 1 回しか呼ばれない"
+  assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件のまま"
+}
+
+test_review_survives_caller_being_killed_midway() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  # timeout はプロセスグループごと殺す。呼び出し側のコマンドがタイムアウトした場面にあたる。
+  (cd "$T/repo" && CLAUDE_STUB_SLEEP=2 timeout 0.5 "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
+  assert_contains "$out" "design.md の図が古い" "呼び直すと、走っていたレビューの結果が得られる"
+  assert_eq 1 "$(cat "$FIX/claude.calls")" "claude は 1 回しか呼ばれない"
+  assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
+}
+
+issue_with_tier() { # $1 最新の実装依頼に書く段
+  jq -n --arg t "$1" '{comments:[
+    {body:"## 実装依頼（2026-01-01、Codex）\n- レビューの段: A"},
+    {body:"レビューからの申し送りです。"},
+    {body:("## 実装依頼（2026-01-02、Codex）\n- 範囲: x\n- レビューの段: " + $t + "\n")}]}' > "$FIX/issue.json"
+}
+
+test_review_tier_b_from_latest_request_comment_uses_cheaper_model() {
+  stub_claude; init_repo_and_pr; issue_with_tier B
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model opus" "段 B は opus で見る"
+  assert_contains "$(cat "$FIX/body")" "、段 B、" "PR 本文の記録に段が入る"
+  assert_contains "$(cat "$FIX/claude.stdin.1")" "要修正だけ" "段 B のプロンプトは要修正に絞る"
+}
+
+test_review_tier_b_does_not_review_again_after_fixes() {
+  stub_claude; init_repo_and_pr; issue_with_tier B
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  new_commit "fix"
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1)"
+  assert_contains "$out" "再レビューはありません" "再レビューしないことを伝える"
+  assert_eq 1 "$(cat "$FIX/claude.calls")" "claude は 1 回しか呼ばれない"
+}
+
+test_review_tier_a_stops_after_three_rounds() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  for n in 2 3; do new_commit "fix $n"; (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null); done
+  new_commit "fix 4"
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1)"
+  assert_contains "$out" "上限" "上限に達したことを伝える"
+  assert_eq 3 "$(cat "$FIX/claude.calls")" "claude は 3 回まで"
+}
+
+test_review_without_delimiters_returns_whole_result() {
+  stub_claude; init_repo_and_pr
+  echo '区切りを忘れたレビューです。要修正: 図が古い。' > "$FIX/claude.result"
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
+  assert_contains "$out" "要修正: 図が古い" "全文が stdout に出る"
+  assert_contains "$(cat "$FIX/body")" "要約を読み取れませんでした" "PR 本文には、読み取れなかったことを記録する"
+}
+
+test_review_claude_error_is_reported_and_can_be_retried() {
+  init_repo_and_pr
+  cat > "$T/bin/claude" <<'EOF'
+#!/usr/bin/env bash
+n=$(( $(cat "$FIX/claude.calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FIX/claude.calls"
+cat > /dev/null
+echo '{"type":"result","is_error":true,"session_id":"sess-x","result":"Failed to authenticate: OAuth session expired"}'
+exit 1
+EOF
+  chmod +x "$T/bin/claude"
+  rc=0; err="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1 >/dev/null)" || rc=$?
+  assert_eq 1 "$rc" "終了コードは 1"
+  assert_contains "$err" "Failed to authenticate" "claude のエラーの文面を伝える"
+  assert_contains "$err" "レビューは行われていません" "レビューされていないことを明示する"
+  case "$(cat "$FIX/body")" in *"回目（"*) echo "    NG: PR 本文に記録が入っている"; return 1 ;; esac
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
+  assert_eq 2 "$(cat "$FIX/claude.calls")" "呼び直すと、もう一度 claude を試す"
+}
+
+test_review_passes_long_lived_token_from_file_without_leaving_it_in_state() {
+  init_repo_and_pr
+  cat > "$T/bin/claude" <<'EOF'
+#!/usr/bin/env bash
+cat > /dev/null
+echo "${CLAUDE_CODE_OAUTH_TOKEN:-}" > "$FIX/claude.token"
+jq -n '{type:"result", is_error:false, session_id:"s", result:"<<<FIX_REQUEST>>>\n指摘なし\n<<<PUBLIC_SUMMARY>>>\n判定: マージ可"}'
+EOF
+  chmod +x "$T/bin/claude"
+  echo "tok-secret-123" > "$T/token"; chmod 600 "$T/token"
+  (cd "$T/repo" && PM_CLAUDE_TOKEN_FILE="$T/token" "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_eq "tok-secret-123" "$(cat "$FIX/claude.token")" "claude にトークンが渡る"
+  assert_eq "" "$(grep -rl 'tok-secret-123' "$T/state" || true)" "state のファイルにトークンが残らない"
+}
+
+test_review_finds_issue_from_closes_line_when_github_does_not_link_it() {
+  # base が default 以外の PR では、GitHub は Closes を紐づけず closingIssuesReferences が空になる。
+  stub_claude
+  PR_CLOSING='[]' PR_BODY=$'概要です。\r\n\r\nCloses #12\r\n' init_repo_and_pr
+  issue_with_tier B
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_contains "$(cat "$FIX/claude.stdin.1")" "gh issue view 12 --comments" "プロンプトに Issue への導線がある"
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model opus" "Issue の実装依頼から段 B を読めている"
+}
+
+test_review_reads_tier_from_request_even_when_a_later_addendum_has_no_tier() {
+  stub_claude; init_repo_and_pr
+  jq -n '{comments:[
+    {body:"## 実装依頼（2026-01-01、Codex）\n- レビューの段: B"},
+    {body:"## 実装依頼への追記（2026-01-02）\n- 範囲を 1 ファイル広げます。"}]}' > "$FIX/issue.json"
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model opus" "追記に段の行が無くても、元の依頼の段 B を読む"
+}
+
+test_review_tier_c_does_not_call_reviewer_and_tells_to_stop() {
+  stub_claude; init_repo_and_pr; issue_with_tier C
+  rc=0; out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1)" || rc=$?
+  assert_eq 0 "$rc" "正常に終わる"
+  assert_contains "$out" "段 C はレビューを呼びません" "レビューが無いことを伝える"
+  assert_eq "" "$(cat "$FIX/claude.calls" 2>/dev/null)" "claude は呼ばれない"
+}
+
+test_review_allows_only_check_commands_of_pnpm() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  args="$(cat "$FIX/claude.args.1")"
+  case "$args" in *"Bash(pnpm *)"*) echo "    NG: pnpm を丸ごと許可している（exec と dlx で任意のコマンドが通る）"; return 1 ;; esac
+  for c in "pnpm test" "pnpm typecheck" "pnpm knip" "pnpm turbo run"; do
+    assert_contains "$args" "Bash($c *)" "$c は許可する"
+  done
+}
+
+test_review_logs_only_the_three_known_lines_of_public_summary() {
+  stub_claude; init_repo_and_pr
+  cat > "$FIX/claude.result" <<'EOF'
+<<<FIX_REQUEST>>>
+指摘なし
+<<<PUBLIC_SUMMARY>>>
+以下が要約です。
+判定: マージ可
+件数: 要修正 0、推奨 0、任意 0
+申し送り: なし
+補足: 実装者は今回も図を直し漏らした。
+<<<INTERNAL_NOTES>>>
+なし
+EOF
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  body="$(cat "$FIX/body")"
+  assert_contains "$body" "  - 判定: マージ可" "判定は出る"
+  assert_contains "$body" "  - 申し送り: なし" "申し送りは出る"
+  case "$body" in *"補足:"*|*"以下が要約"*) echo "    NG: 決めた 3 種以外の行が PR 本文に出ている"; return 1 ;; esac
+}
+
+test_review_finished_result_is_used_even_if_the_recorded_pid_is_alive() {
+  # レビューが終わったあとで、同じ pid が別のプロセスに使い回された場面。
+  stub_claude; init_repo_and_pr
+  r="$PM_STATE_DIR/reviews/acme--shop/pr-34/round-1"; mkdir -p "$r"
+  git -C "$T/repo" rev-parse HEAD > "$r/head"
+  jq -n --arg res "$REVIEW_RESULT" '{type:"result", is_error:false, session_id:"sess-0", result:$res}' > "$r/out.json"
+  sleep 30 & other=$!; echo "$other" > "$r/pid"
+  rc=0; out="$(cd "$T/repo" && timeout 5 "$HERE/claude-review.sh" 34 2>/dev/null)" || rc=$?
+  kill "$other" 2>/dev/null || true
+  assert_eq 0 "$rc" "待ち続けずに終わる"
+  assert_contains "$out" "design.md の図が古い" "残っていた結果から修正依頼を返す"
+}
+
+test_review_logs_each_call_as_started_joined_or_reshown() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && CLAUDE_STUB_SLEEP=2 timeout 0.5 "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
+  log="$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log"
+  assert_eq "1 回目 開始
+1 回目 合流
+1 回目 済みの再表示" "$(cut -f2- "$log" | tr '\t' ' ')" "呼び出しごとに、回と種類が 1 行ずつ残る"
+  assert_eq 3 "$(cut -f1 "$log" | grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}')" "各行の先頭は時刻"
+}
+
+test_review_tells_implementer_to_stop_when_a_finding_needs_human_decision() {
+  stub_claude; init_repo_and_pr
+  cat > "$FIX/claude.result" <<'EOF'
+<<<FIX_REQUEST>>>
+## 判断が要る
+1. 入力の検証を、この PR で直すか #99 へ送るかを決めてください。
+## 要修正
+1. design.md の図が古い。
+<<<PUBLIC_SUMMARY>>>
+判定: 人の判断待ち
+件数: 判断が要る 1、要修正 1、推奨 0、任意 0
+申し送り: なし
+<<<INTERNAL_NOTES>>>
+なし
+EOF
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
+  assert_contains "$(echo "$out" | head -3)" "「判断が要る」の指摘が 1 件あります" "先頭で件数を伝える"
+  assert_contains "$(echo "$out" | head -3)" "止まってください" "先頭で、止まるよう伝える"
+  assert_contains "$out" "#99 へ送るか" "指摘の本文も出る"
+  assert_contains "$(cat "$FIX/body")" "  - 件数: 判断が要る 1、要修正 1" "PR 本文の件数に、判断が要る件数が入る"
+}
+
+test_review_does_not_tell_to_stop_when_no_finding_needs_human_decision() {
+  stub_claude; init_repo_and_pr
+  printf '<<<FIX_REQUEST>>>\n指摘なし\n<<<PUBLIC_SUMMARY>>>\n判定: マージ可\n件数: 判断が要る 0、要修正 0、推奨 0、任意 0\n申し送り: なし\n' > "$FIX/claude.result"
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
+  case "$out" in *"止まってください"*) echo "    NG: 判断が要る指摘が 0 件なのに、止まるよう伝えている"; return 1 ;; esac
+}
+
+test_review_prompt_keeps_a_path_for_human_decisions_and_request_errors() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  prompt="$(cat "$FIX/claude.stdin.1")"
+  assert_contains "$prompt" "実装依頼と設計ドキュメントが食い違うときは、設計を正とし、食い違いそのものを" "依頼の誤りを、実装者とレビュアーが共有しない"
+  assert_contains "$prompt" "重大度順（判断が要る、要修正、推奨、任意）" "修正依頼に 4 つめの区分がある"
+  assert_contains "$prompt" "件数: 判断が要る <n>、要修正 <n>、推奨 <n>、任意 <n>" "件数の行に、判断が要る件数がある"
+}
+
+# --- status.sh ---------------------------------------------------------------
+
+test_status_shows_review_log_of_open_prs() {
+  echo '{"number":12,"title":"x","state":"OPEN","stateReason":null,"body":"","assignees":[],"labels":[]}' > "$FIX/issue.json"
+  jq -n '[{number:34, title:"feat", headRefName:"feat/12-x", isDraft:false, mergeable:"MERGEABLE", mergeStateStatus:"CLEAN",
+           additions:1, deletions:0, updatedAt:"2026-01-01T00:00:00Z", closingIssuesReferences:[{number:12}], files:[{path:"a.ts"}],
+           body:"概要\n\n## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、fable、段 A、abc1234）\n  - 判定: 要修正の解消後にマージ可\n- 2 回目（2026-01-02、fable、段 A、def5678）\n  - 判定: マージ可\n  - 件数: 要修正 0、推奨 1、任意 0\n<!-- progress-manager:review:end -->\n\nCloses #12"},
+          {number:35, title:"chore", headRefName:"chore/13-y", isDraft:false, mergeable:"MERGEABLE", mergeStateStatus:"CLEAN",
+           additions:1, deletions:0, updatedAt:"2026-01-01T00:00:00Z", closingIssuesReferences:[], files:[{path:"b.ts"}], body:"概要だけ"}]' > "$FIX/prs.json"
+  out="$(cd "$T" && "$HERE/status.sh" -R acme/shop -i 12)"
+  assert_contains "$out" "-- レビューの経過" "見出しが出る"
+  assert_contains "$out" "#34: 2 回目（2026-01-02、fable、段 A、def5678） 判定: マージ可 / 件数: 要修正 0、推奨 1、任意 0" "最新の回の判定と件数が 1 行で出る"
+  assert_contains "$out" "#35: 記録なし" "記録の無い PR はそう出る"
+}
+
+status_pr() { # $1 番号, $2 closing の JSON, $3 本文, $4 base, $5 head
+  jq -n --argjson n "$1" --argjson closing "$2" --arg body "$3" --arg base "${4:-main}" --arg head "${5:-feat/x}" \
+    '{number:$n, title:"feat", headRefName:$head, baseRefName:$base, isDraft:false, mergeable:"MERGEABLE", mergeStateStatus:"CLEAN",
+      additions:1, deletions:0, updatedAt:"2026-01-01T00:00:00Z", closingIssuesReferences:$closing, files:[{path:"src/pr-\($n).ts"}], body:$body}'
+}
+
+test_status_links_pr_to_issue_by_closes_line_when_github_does_not_link_it() {
+  echo '{"number":12,"title":"x","state":"OPEN","stateReason":null,"body":"","assignees":[],"labels":[]}' > "$FIX/issue.json"
+  status_pr 34 '[]' $'概要\r\n\r\nCloses #12\r\n' feat/brand | jq -s . > "$FIX/prs.json"
+  out="$(cd "$T" && "$HERE/status.sh" -R acme/shop -i 12)"
+  assert_contains "$(echo "$out" | grep '^#12')" "PR #34" "PR が開いている Issue は、着手可能ではなく PR ありと出る"
+}
+
+test_status_conflict_check_compares_each_pr_with_its_own_base() {
+  g() { git -C "$T/work" -c user.name=t -c user.email=t@example.com "$@"; }
+  git init -q --bare -b main "$T/origin.git"
+  git init -q -b main "$T/work"; g remote add origin "$T/origin.git"
+  echo v0 > "$T/work/a.txt"; g add a.txt; g commit -q -m init
+  g branch feat/brand
+  echo main-v2 > "$T/work/a.txt"; g commit -q -am "main changes a"
+  g switch -q -c feat/y; echo y > "$T/work/c.txt"; g add c.txt; g commit -q -m y
+  g switch -q feat/brand; echo brand > "$T/work/a.txt"; g commit -q -am "brand changes a"
+  g switch -q -c feat/x; echo x > "$T/work/b.txt"; g add b.txt; g commit -q -m x
+  g push -q origin main feat/brand feat/x feat/y
+  echo '{"number":12,"title":"x","state":"OPEN","stateReason":null,"body":"","assignees":[],"labels":[]}' > "$FIX/issue.json"
+  { status_pr 34 '[]' "概要" feat/brand feat/x; status_pr 35 '[]' "概要" main feat/y; } | jq -s . > "$FIX/prs.json"
+  out="$(cd "$T/work" && "$HERE/status.sh" -R acme/shop -i 12 -c)"
+  assert_contains "$out" "#34 × feat/brand: 競合なし" "feat/brand 向けの PR は feat/brand と比べる（main とは a.txt が競合する構成）"
+  assert_contains "$out" "#35 × main: 競合なし" "main 向けの PR は main と比べる"
+  case "$out" in *"#34 × #35"*) echo "    NG: base の違う PR どうしを比べている"; return 1 ;; esac
+}
+
+test_status_reads_review_log_from_body_with_crlf() {
+  echo '{"number":12,"title":"x","state":"OPEN","stateReason":null,"body":"","assignees":[],"labels":[]}' > "$FIX/issue.json"
+  status_pr 34 '[{"number":12}]' $'概要\r\n\r\n## レビューの経過\r\n<!-- progress-manager:review:start -->\r\n- 1 回目（2026-01-01、fable、段 A、abc1234）\r\n  - 判定: マージ可\r\n<!-- progress-manager:review:end -->\r\n' | jq -s . > "$FIX/prs.json"
+  out="$(cd "$T" && "$HERE/status.sh" -R acme/shop -i 12)"
+  assert_contains "$out" "#34: 1 回目（2026-01-01、fable、段 A、abc1234） 判定: マージ可" "CRLF の本文からも記録を読める"
+}
+
+test_status_flags_pr_waiting_for_human_decision() {
+  echo '{"number":12,"title":"x","state":"OPEN","stateReason":null,"body":"","assignees":[],"labels":[]}' > "$FIX/issue.json"
+  { status_pr 34 '[{"number":12}]' $'概要\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、fable、段 A、abc1234）\n  - 判定: 人の判断待ち\n  - 件数: 判断が要る 2、要修正 1、推奨 0、任意 0\n<!-- progress-manager:review:end -->'
+    status_pr 35 '[]' $'概要\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、opus、段 B、def5678）\n  - 判定: マージ可\n  - 件数: 判断が要る 0、要修正 0、推奨 0、任意 0\n<!-- progress-manager:review:end -->'; } | jq -s . > "$FIX/prs.json"
+  out="$(cd "$T" && "$HERE/status.sh" -R acme/shop -i 12)"
+  assert_contains "$out" "!! #34: 人の判断を待っている指摘が 2 件ある" "判断待ちの PR に印が付く"
+  case "$out" in *"!! #35"*) echo "    NG: 判断待ちが 0 件の PR に印が付いている"; return 1 ;; esac
+}
+
+for t in $(declare -F | awk '{print $3}' | grep '^test_'); do run_test "$t"; done
+echo "pass=$PASS fail=$FAIL"
+[ "$FAIL" -eq 0 ]
