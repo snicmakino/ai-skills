@@ -9,9 +9,9 @@ usage() {
 usage: claude-review.sh [-R owner/repo] [-t A|B|C] [-m MODEL] <PR>
 
   PR のブランチを checkout し、push を済ませた作業ツリーで呼ぶ。
-  -t  レビューの段。省略時は、Issue の「実装依頼」のコメント（追記を含む）に最後に現れた「レビューの段: X」から読む。無ければ A
+  -t  レビューランク。省略時は、Issue の「実装依頼」のコメント（追記を含む）に最後に現れた「レビューランク: X」から読む。無ければ A
       A = 最上位のモデルで、修正のたびに見直す / B = 安いモデルで 1 回だけ、要修正に絞る / C = レビューを呼ばずに終わる
-  -m  レビューに使うモデル（既定は段 A = fable、段 B = opus）
+  -m  レビューに使うモデル（既定はランク A = fable、ランク B = sonnet）
 
   認証: ~/.config/progress-manager/claude-oauth-token（権限 600）があれば、中身を CLAUDE_CODE_OAUTH_TOKEN として claude に渡す。
         中身は claude setup-token で作る長期トークン。無ければ、claude の通常の認証に任せる。
@@ -44,14 +44,14 @@ ISSUE="$(jq -r '.closingIssuesReferences[0].number
 if [ -z "$TIER" ] && [ -n "$ISSUE" ]; then
   TIER="$(gh issue view "$ISSUE" -R "$REPO" --json comments |
     jq -r '.comments[].body | select(test("^## 実装依頼")) | gsub("\r"; "")' |
-    sed -n 's/^[-*[:space:]]*レビューの段[:：][[:space:]]*\([A-Za-z]\).*/\1/p' | tail -1 | tr a-z A-Z)"
+    sed -n 's/^[-*[:space:]]*レビューランク[:：][[:space:]]*\([A-Za-z]\).*/\1/p' | tail -1 | tr a-z A-Z)"
 fi
 TIER="${TIER:-A}"
 case "$TIER" in
   A) : "${MODEL:=fable}" ;;
-  B) : "${MODEL:=opus}" ;;
-  C) echo "段 C はレビューを呼びません。機械検査（hook）が通っていれば、止まってください。"; exit 0 ;;
-  *) echo "レビューの段が A、B、C のどれでもない: $TIER" >&2; exit 2 ;;
+  B) : "${MODEL:=sonnet}" ;;
+  C) echo "ランク C はレビューを呼びません。機械検査（hook）が通っていれば、止まってください。"; exit 0 ;;
+  *) echo "レビューランクが A、B、C のどれでもない: $TIER" >&2; exit 2 ;;
 esac
 
 # 「判断が要る」の指摘は、実装者が自分で片方を選んで進むと、人が判断する機会が消える。先頭で止める。
@@ -88,10 +88,12 @@ else
   ROUND=$(( ${LAST:-0} + 1 ))
 fi
 if [ "$TIER" = "B" ] && [ "$ROUND" -gt 1 ]; then
-  echo "段 B の再レビューはありません。要修正を直したことと、採らなかった指摘の理由を PR 本文に書いて、止まってください。"
+  log_call "$ROUND" "再レビューなし"
+  echo "ランク B の再レビューはありません。要修正を直したことと、採らなかった指摘の理由を PR 本文に書いて、止まってください。"
   exit 0
 fi
 if [ "$ROUND" -gt "$MAX_ROUNDS" ]; then
+  log_call "$ROUND" "上限"
   echo "レビューの上限（$MAX_ROUNDS 回）に達しました。残っている指摘と、採らなかった理由を PR 本文に書いて、止まってください。続きは人が判断します。"
   exit 0
 fi
@@ -155,6 +157,7 @@ PR #$PR をレビューしてください（${ISSUE:+Issue #$ISSUE、}base は $
   - メモリにしか無い決定と食い違っていないか。
 - 実装依頼のコメントは、誤っていることがあります。実装依頼と設計ドキュメントが食い違うときは、設計を正とし、食い違いそのものを「判断が要る」の指摘として出してください。実装が依頼どおりでも、設計と違えば指摘の対象です。
 - 指摘は出し切ってください。1 回で見つけられるものを次の回へ残さないでください。同じ根から出ている指摘は、根を 1 つ示してください。
+- Bash は 1 コマンドずつ実行する。パイプ、;、プロセス置換を使わない。ファイルは Read と Grep で読む。許可の無いコマンドは拒否されて、そのぶん見落とす。
 $TIER_NOTE
 
 $OUTPUT_FORMAT
@@ -162,8 +165,13 @@ EOF
 fi
 
 # 呼び出し側のコマンドがタイムアウトで殺されても、レビューは走り切らせる。呼び直しは下の待ちに合流する。
+# --restricted は settings ファイルを読まない。読むと auto モードの分類器が、許可リストに無いコマンドを通す（#717 で pnpm exec が走った）。
+# Bash は restricted で消えるので --tools で戻し、許可は --allowedTools だけにする。読めるのは作業ツリーと、auto-memory のディレクトリだけ。
 # pnpm は検査のコマンドだけを許す。丸ごと許すと、exec と dlx で任意のコマンドが通る。
+MEMORY_DIR="${PM_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}/$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)" | sed 's#/#-#g')/memory"
+ADD_DIR_ARGS=(); [ -d "$MEMORY_DIR" ] && ADD_DIR_ARGS=(--add-dir "$MEMORY_DIR")
 CLAUDE_ARGS=(-p "${RESUME_ARGS[@]}" --model "$MODEL" --output-format json --permission-prompts none
+  --restricted --tools "Bash,Read,Grep,Glob" "${ADD_DIR_ARGS[@]}"
   --allowedTools "Read Grep Glob Bash(git diff *) Bash(git log *) Bash(git show *) Bash(git status *) Bash(gh issue view *) Bash(gh pr view *) Bash(gh pr diff *) Bash(pnpm test) Bash(pnpm test *) Bash(pnpm typecheck) Bash(pnpm typecheck *) Bash(pnpm knip) Bash(pnpm knip *) Bash(pnpm turbo run *)"
   --disallowedTools "Edit Write NotebookEdit")
 {
@@ -207,7 +215,7 @@ if [ ! -s "$RDIR/fix-request.md" ] || [ ! -s "$RDIR/public.md" ]; then
 fi
 
 {
-  echo "- $ROUND 回目（$(date +%Y-%m-%d)、$MODEL、段 $TIER、${HEAD_SHA:0:7}）"
+  echo "- $ROUND 回目（$(date +%Y-%m-%d)、$MODEL、ランク $TIER、${HEAD_SHA:0:7}）"
   sed -e '/^[[:space:]]*$/d' -e 's/^/  - /' "$RDIR/public.md"
 } > "$RDIR/entry.md"
 "$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$RDIR/entry.md"

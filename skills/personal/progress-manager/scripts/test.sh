@@ -224,20 +224,28 @@ test_review_survives_caller_being_killed_midway() {
   assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
 }
 
-issue_with_tier() { # $1 最新の実装依頼に書く段
+issue_with_tier() { # $1 最新の実装依頼に書くレビューランク
   jq -n --arg t "$1" '{comments:[
-    {body:"## 実装依頼（2026-01-01、Codex）\n- レビューの段: A"},
+    {body:"## 実装依頼（2026-01-01、Codex）\n- レビューランク: A"},
     {body:"レビューからの申し送りです。"},
-    {body:("## 実装依頼（2026-01-02、Codex）\n- 範囲: x\n- レビューの段: " + $t + "\n")}]}' > "$FIX/issue.json"
+    {body:("## 実装依頼（2026-01-02、Codex）\n- 範囲: x\n- レビューランク: " + $t + "\n")}]}' > "$FIX/issue.json"
+}
+
+test_review_ignores_the_old_name_of_the_rank_line() {
+  stub_claude; init_repo_and_pr
+  jq -n '{comments:[{body:"## 実装依頼（2026-01-01、Codex）\n- レビューの段: B"}]}' > "$FIX/issue.json"
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model fable" "旧称「レビューの段」は読まず、ランク A として扱う"
 }
 
 test_review_tier_b_from_latest_request_comment_uses_cheaper_model() {
   stub_claude; init_repo_and_pr; issue_with_tier B
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
-  assert_contains "$(cat "$FIX/claude.args.1")" "--model opus" "段 B は opus で見る"
-  assert_contains "$(cat "$FIX/body")" "、段 B、" "PR 本文の記録に段が入る"
-  assert_contains "$(cat "$FIX/claude.stdin.1")" "要修正だけ" "段 B のプロンプトは要修正に絞る"
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model sonnet" "ランク B は sonnet で見る"
+  assert_contains "$(cat "$FIX/body")" "、ランク B、" "PR 本文の記録にランクが入る"
+  assert_contains "$(cat "$FIX/claude.stdin.1")" "要修正だけ" "ランク B のプロンプトは要修正に絞る"
 }
 
 test_review_tier_b_does_not_review_again_after_fixes() {
@@ -311,24 +319,24 @@ test_review_finds_issue_from_closes_line_when_github_does_not_link_it() {
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
   assert_contains "$(cat "$FIX/claude.stdin.1")" "gh issue view 12 --comments" "プロンプトに Issue への導線がある"
-  assert_contains "$(cat "$FIX/claude.args.1")" "--model opus" "Issue の実装依頼から段 B を読めている"
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model sonnet" "Issue の実装依頼からランク B を読めている"
 }
 
 test_review_reads_tier_from_request_even_when_a_later_addendum_has_no_tier() {
   stub_claude; init_repo_and_pr
   jq -n '{comments:[
-    {body:"## 実装依頼（2026-01-01、Codex）\n- レビューの段: B"},
+    {body:"## 実装依頼（2026-01-01、Codex）\n- レビューランク: B"},
     {body:"## 実装依頼への追記（2026-01-02）\n- 範囲を 1 ファイル広げます。"}]}' > "$FIX/issue.json"
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
-  assert_contains "$(cat "$FIX/claude.args.1")" "--model opus" "追記に段の行が無くても、元の依頼の段 B を読む"
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model sonnet" "追記にランクの行が無くても、元の依頼のランク B を読む"
 }
 
 test_review_tier_c_does_not_call_reviewer_and_tells_to_stop() {
   stub_claude; init_repo_and_pr; issue_with_tier C
   rc=0; out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1)" || rc=$?
   assert_eq 0 "$rc" "正常に終わる"
-  assert_contains "$out" "段 C はレビューを呼びません" "レビューが無いことを伝える"
+  assert_contains "$out" "ランク C はレビューを呼びません" "レビューが無いことを伝える"
   assert_eq "" "$(cat "$FIX/claude.calls" 2>/dev/null)" "claude は呼ばれない"
 }
 
@@ -429,6 +437,40 @@ test_review_prompt_keeps_a_path_for_human_decisions_and_request_errors() {
   assert_contains "$prompt" "件数: 判断が要る <n>、要修正 <n>、推奨 <n>、任意 <n>" "件数の行に、判断が要る件数がある"
 }
 
+test_review_prompt_tells_reviewer_to_run_bash_one_command_at_a_time() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_contains "$(cat "$FIX/claude.stdin.1")" "Bash は 1 コマンドずつ実行する。パイプ、;、プロセス置換を使わない。ファイルは Read と Grep で読む" "複合の Bash は拒否されるので、先に伝える"
+}
+
+test_review_logs_calls_that_end_without_a_review() {
+  stub_claude; init_repo_and_pr; issue_with_tier B
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  new_commit "fix"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  log="$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log"
+  assert_eq "1 回目 開始
+2 回目 再レビューなし" "$(cut -f2- "$log" | tr '\t' ' ')" "再レビューなしで終わる呼び出しも残る"
+  issue_with_tier A; rm -rf "$PM_STATE_DIR/reviews/acme--shop/pr-34"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  for n in 2 3 4; do new_commit "fix $n"; (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null); done
+  assert_eq "4 回目 上限" "$(tail -1 "$log" | cut -f2- | tr '\t' ' ')" "上限で終わる呼び出しも残る"
+}
+
+test_review_runs_claude_restricted_so_only_the_allow_list_applies() {
+  # 設定ファイルの auto モードの分類器が、許可リストに無い pnpm exec を通した（#717）。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  mem="$T/projects/$(echo "$T/repo" | sed 's#/#-#g')/memory"; mkdir -p "$mem"
+  (cd "$T/repo" && PM_CLAUDE_PROJECTS_DIR="$T/projects" "$HERE/claude-review.sh" 34 > /dev/null)
+  args="$(cat "$FIX/claude.args.1")"
+  assert_contains "$args" "--restricted" "settings ファイルを読まない"
+  assert_contains "$args" "--tools Bash,Read,Grep,Glob" "restricted で消える Bash を名指しで戻す"
+  assert_contains "$args" "--add-dir $mem" "メモリのディレクトリは読めるようにする"
+}
+
 # --- status.sh ---------------------------------------------------------------
 
 test_status_shows_review_log_of_open_prs() {
@@ -490,6 +532,18 @@ test_status_flags_pr_waiting_for_human_decision() {
   out="$(cd "$T" && "$HERE/status.sh" -R acme/shop -i 12)"
   assert_contains "$out" "!! #34: 人の判断を待っている指摘が 2 件ある" "判断待ちの PR に印が付く"
   case "$out" in *"!! #35"*) echo "    NG: 判断待ちが 0 件の PR に印が付いている"; return 1 ;; esac
+}
+
+test_status_and_log_work_with_old_and_new_rank_names_mixed_in_one_body() {
+  body=$'概要\n\n## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、fable、段 A、abc1234）\n  - 判定: 要修正の解消後にマージ可\n- 2 回目（2026-01-02、fable、ランク A、def5678）\n  - 判定: マージ可\n  - 件数: 判断が要る 0、要修正 0、推奨 0、任意 0\n<!-- progress-manager:review:end -->\n\nCloses #12'
+  echo '{"number":12,"title":"x","state":"OPEN","stateReason":null,"body":"","assignees":[],"labels":[]}' > "$FIX/issue.json"
+  status_pr 34 '[{"number":12}]' "$body" | jq -s . > "$FIX/prs.json"
+  out="$(cd "$T" && "$HERE/status.sh" -R acme/shop -i 12)"
+  assert_contains "$out" "#34: 2 回目（2026-01-02、fable、ランク A、def5678） 判定: マージ可" "最新の回を読む"
+  printf '%s\n' "$body" > "$FIX/body"
+  printf -- '- 1 回目（2026-01-03、fable、ランク A、abc1234）\n  - 判定: マージ可\n' > "$T/e.md"
+  "$HERE/pr-review-log.sh" 34 "$T/e.md"
+  assert_eq 1 "$(grep -c '^- 1 回目' "$FIX/body")" "旧称の記録があっても、同じ回と先頭の記録は足さない"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do run_test "$t"; done
