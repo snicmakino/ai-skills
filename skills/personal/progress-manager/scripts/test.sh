@@ -236,7 +236,7 @@ test_review_ignores_the_old_name_of_the_rank_line() {
   jq -n '{comments:[{body:"## 実装依頼（2026-01-01、Codex）\n- レビューの段: B"}]}' > "$FIX/issue.json"
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
-  assert_contains "$(cat "$FIX/claude.args.1")" "--model fable" "旧称「レビューの段」は読まず、ランク A として扱う"
+  assert_contains "$(cat "$FIX/claude.args.1")" "--model claude-opus-5-5" "旧称「レビューの段」は読まず、ランク A として扱う"
 }
 
 test_review_tier_b_from_latest_request_comment_uses_cheaper_model() {

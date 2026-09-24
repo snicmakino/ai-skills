@@ -10,8 +10,8 @@ usage: claude-review.sh [-R owner/repo] [-t A|B|C] [-m MODEL] <PR>
 
   PR のブランチを checkout し、push を済ませた作業ツリーで呼ぶ。
   -t  レビューランク。省略時は、Issue の「実装依頼」のコメント（追記を含む）に最後に現れた「レビューランク: X」から読む。無ければ A
-      A = 最上位のモデルで、修正のたびに見直す / B = 安いモデルで 1 回だけ、要修正に絞る / C = レビューを呼ばずに終わる
-  -m  レビューに使うモデル（既定はランク A = fable、ランク B = sonnet）
+      A = 上位のモデルで、修正のたびに見直す / B = 安いモデルで 1 回だけ、要修正に絞る / C = レビューを呼ばずに終わる
+  -m  レビューに使うモデル（既定はランク A = claude-opus-5-5、ランク B = sonnet。2026-09-24 に fable から替えた）
 
   認証: ~/.config/progress-manager/claude-oauth-token（権限 600）があれば、中身を CLAUDE_CODE_OAUTH_TOKEN として claude に渡す。
         中身は claude setup-token で作る長期トークン。無ければ、claude の通常の認証に任せる。
@@ -48,7 +48,7 @@ if [ -z "$TIER" ] && [ -n "$ISSUE" ]; then
 fi
 TIER="${TIER:-A}"
 case "$TIER" in
-  A) : "${MODEL:=fable}" ;;
+  A) : "${MODEL:=claude-opus-5-5}" ;;
   B) : "${MODEL:=sonnet}" ;;
   C) echo "ランク C はレビューを呼びません。機械検査（hook）が通っていれば、止まってください。"; exit 0 ;;
   *) echo "レビューランクが A、B、C のどれでもない: $TIER" >&2; exit 2 ;;
