@@ -460,7 +460,7 @@ test_review_logs_calls_that_end_without_a_review() {
 }
 
 test_review_runs_claude_restricted_so_only_the_allow_list_applies() {
-  # 設定ファイルの auto モードの分類器が、許可リストに無い pnpm exec を通した（#717）。
+  # 設定ファイルの auto モードの分類器が、許可リストに無い pnpm exec を通した（実運用で確認）。
   stub_claude; init_repo_and_pr
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
   mem="$T/projects/$(echo "$T/repo" | sed 's#/#-#g')/memory"; mkdir -p "$mem"

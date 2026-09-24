@@ -165,7 +165,7 @@ EOF
 fi
 
 # 呼び出し側のコマンドがタイムアウトで殺されても、レビューは走り切らせる。呼び直しは下の待ちに合流する。
-# --restricted は settings ファイルを読まない。読むと auto モードの分類器が、許可リストに無いコマンドを通す（#717 で pnpm exec が走った）。
+# --restricted は settings ファイルを読まない。読むと auto モードの分類器が、許可リストに無いコマンドを通す（実運用で pnpm exec が走った）。
 # Bash は restricted で消えるので --tools で戻し、許可は --allowedTools だけにする。読めるのは作業ツリーと、auto-memory のディレクトリだけ。
 # pnpm は検査のコマンドだけを許す。丸ごと許すと、exec と dlx で任意のコマンドが通る。
 MEMORY_DIR="${PM_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}/$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)" | sed 's#/#-#g')/memory"
