@@ -4,6 +4,7 @@
 プロジェクトに閉じない知見と数字だけをここに置き、区切り（仕掛中ゼロ）のたびに見直す。
 PR や Issue の番号、機能の名前のような案件の詳細は、プロジェクトのメモリに置く。
 元データは、`scripts/claude-review.sh` が残す `~/.local/state/progress-manager/reviews/<owner>--<repo>/pr-<N>/round-<n>/` の `out.json`、`entry.md`、`internal.md` と、PR 本文の「レビューの経過」である。
+`out.json` は、claude の出力のうち、結果の 1 行である。スクリプトが、bosun の残したログから写す。
 集計は手作業にせず、この 3 つを読むスクリプトで出す。
 
 ## 現行の割り当て（2026-09-24 時点）
@@ -161,26 +162,30 @@ Astra（ランク A の実装）は変えない。
 
 ### レビューの対照の手順
 
-`claude-review.sh` が残す `round-1/run.sh` は、そのレビューを起動した claude のコマンドそのものである。
-モデルと出力先だけを替えて、PR の先頭を checkout した作業ツリーで流す。
+`claude-review.sh` が残す `round-1/run.sh` は、そのレビューを起動した bosun のコマンドの記録である。
+モデルとジョブの鍵と出力先を替えて、PR の先頭を checkout した作業ツリーで流す。
+ジョブの鍵を替えるのは、元のレビューのジョブと分けて、新しいセッションで始めるためである。
 PR 本文には書かず、結果は手元で突き合わせる。
 
 ```bash
 R=~/.local/state/progress-manager/reviews/<owner>--<repo>/pr-<N>/round-1
 C=$R/contrast-<model>
 mkdir -p "$C"
-sed -e 's/--model <元のモデル>/--model <対照のモデル>/' -e "s#$R/#$C/#g" "$R/run.sh" > "$C/run.sh"
+cp "$R/prompt.md" "$C/prompt.md"
+sed -e 's/--agent-arg=<元のモデル>/--agent-arg=<対照のモデル>/' -e 's|--job-key [^ ]*|--job-key contrast-<model>-pr-<N>|' -e "s#$R/#$C/#g" "$R/run.sh" > "$C/run.sh"
 git -C <リポ> worktree add --detach /tmp/contrast-<N> "$(cat "$R/head")"
-cd /tmp/contrast-<N> && pnpm install --frozen-lockfile --ignore-scripts && bash "$C/run.sh"
+cd /tmp/contrast-<N> && pnpm install --frozen-lockfile --ignore-scripts && bash "$C/run.sh" | tee "$C/bosun.out"
+jq -cR 'fromjson? | select(.type == "result")' "$(sed -n 's/^log: //p' "$C/bosun.out")" | tail -1 > "$C/out.json"
 jq -r .result "$C/out.json" > "$C/result.md"
 jq '{duration_api_ms, total_cost_usd, num_turns}' "$C/out.json"
 ```
 
+bosun は、worktree を作らずに、コマンドを流した作業ツリー（ここでは `/tmp/contrast-<N>`）でレビューを動かす。
 `run.sh` はトークンをファイルから読むので、そのまま動く。
 
 同じ条件にするために、次の 4 つを守る（1 回目の対照が、管理セッションのメモリへの書き込みで汚染して無効になった学び）。
 
-- PR 本文は、実装者が 1 回目の結果と採否を書き足している。編集履歴（GraphQL の `pullRequest.userContentEdits` の `diff`）から、`calls.log` の開始より前の版を取り出し、作業ツリーに置いて、プロンプトの「PR の本文（gh pr view N）」をその版を読む文に差し替える。`run.sh` の許可の一覧からは `Bash(gh pr view *)` を外す
+- PR 本文は、実装者が 1 回目の結果と採否を書き足している。編集履歴（GraphQL の `pullRequest.userContentEdits` の `diff`）から、`calls.log` の開始より前の版を取り出し、作業ツリーに置いて、`$C/prompt.md` の「PR の本文（gh pr view N）」をその版を読む文に差し替える。`run.sh` の許可の一覧（`--agent-arg=` で渡している `--allowedTools` の値）からは `Bash(gh pr view *)` を外す
 - メモリは `--add-dir` で読まれる。管理セッションは、対照が終わるまで、そのレビューの結果をメモリに書かない。開始のあとにメモリが変わっていたら（`find -newermt`）、開始の前の状態に戻した写しを作り、`--add-dir` をその写しに替える
 - 入れ子の claude の版を確かめる（`claude --version`。Opus 5.5 は 2.1.280 以上が要る）
 - 終わったら、セッションの記録（`~/.claude/projects/<cwd を - 区切り>/<session_id>.jsonl`）の `tool_use` と `tool_result` で、読んだファイルと、拒否された操作を確かめる

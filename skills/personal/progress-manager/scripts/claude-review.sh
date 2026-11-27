@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Codex などの実装セッションが、自分の PR を Claude にレビューさせる。人の橋渡しを無くすためのもの。
 # PR のブランチを checkout した作業ツリーで呼ぶ。修正依頼を stdout に出し、公開の要約を PR 本文に記録する。
-# 依存: claude（認証済み）、gh（認証済み）、jq、git、awk。
+# レビューの起動、終わるまでの待ち、呼び直しの合流、セッションの再開は、bosun に任せる（kgplanning/bosun の docs/decisions/0009）。
+# このスクリプトが持つのは、プロンプトの組み立て、レビューランクと回数の決まり、結果の記録である。
+# 依存: bosun、claude（認証済み）、gh（認証済み）、jq、git、awk。
 set -euo pipefail
 
 usage() {
@@ -15,6 +17,7 @@ usage: claude-review.sh [-R owner/repo] [-t A|B|C] [-m MODEL] <PR>
 
   認証: ~/.config/progress-manager/claude-oauth-token（権限 600）があれば、中身を CLAUDE_CODE_OAUTH_TOKEN として claude に渡す。
         中身は claude setup-token で作る長期トークン。無ければ、claude の通常の認証に任せる。
+  bosun: PATH から探す。別の場所のものを使うときは、PM_BOSUN_BIN で指す。
 EOF
   exit 2
 }
@@ -65,7 +68,9 @@ print_fix_request() { # $1 回のディレクトリ
   cat "$1/fix-request.md"
 }
 
-log_call() { printf '%s\t%s 回目\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$1" "$2" >> "$STATE/calls.log"; }
+# 記録は、呼び出しの結果が分かってから書く。時刻は、呼び出しを始めた時刻にする。
+CALLED_AT="$(date +%Y-%m-%dT%H:%M:%S)"
+log_call() { printf '%s\t%s 回目\t%s\n' "$CALLED_AT" "$1" "$2" >> "$STATE/calls.log"; }
 
 LOCAL_HEAD="$(git rev-parse HEAD)"
 if [ "$LOCAL_HEAD" != "$HEAD_SHA" ]; then
@@ -73,20 +78,17 @@ if [ "$LOCAL_HEAD" != "$HEAD_SHA" ]; then
   exit 1
 fi
 
-LAST="$(find "$STATE" -maxdepth 1 -name 'round-*' -type d | sed 's/.*round-//' | sort -n | tail -1)"
+# 終わった回の記録は、$STATE/round-<n>/ にある。記録は回が終わったときに書き、done を最後に置く。
+# done の無いディレクトリは、記録の途中で止まったものか、bosun に載せ替える前のスクリプトの残りなので、数えない。
+LAST="$(find "$STATE" -mindepth 2 -maxdepth 2 -path '*/round-*/done' | sed 's#.*/round-\([0-9]*\)/done#\1#' | sort -n | tail -1)"
 if [ -n "$LAST" ] && [ "$(cat "$STATE/round-$LAST/head")" = "$HEAD_SHA" ]; then
-  if [ -e "$STATE/round-$LAST/done" ]; then
-    echo "（この先頭 ${HEAD_SHA:0:7} は $LAST 回目でレビュー済みです。前の修正依頼をもう一度出します。）" >&2
-    log_call "$LAST" "済みの再表示"
-    print_fix_request "$STATE/round-$LAST"
-    exit 0
-  fi
-  # 同じ先頭で終わっていない回は、新しい回にせず、走っているレビューに合流する（死んでいればやり直す）。
-  ROUND="$LAST"
-  LAST="$(( LAST - 1 ))"; [ "$LAST" -eq 0 ] && LAST=""
-else
-  ROUND=$(( ${LAST:-0} + 1 ))
+  echo "（この先頭 ${HEAD_SHA:0:7} は $LAST 回目でレビュー済みです。前の修正依頼をもう一度出します。）" >&2
+  log_call "$LAST" "済みの再表示"
+  print_fix_request "$STATE/round-$LAST"
+  exit 0
 fi
+# 同じ先頭で終わっていないレビューは、同じ回のまま bosun が引き受ける。走っていれば合流し、失敗していればやり直す。
+ROUND=$(( ${LAST:-0} + 1 ))
 if [ "$TIER" = "B" ] && [ "$ROUND" -gt 1 ]; then
   log_call "$ROUND" "再レビューなし"
   echo "ランク B の再レビューはありません。要修正を直したことと、採らなかった指摘の理由を PR 本文に書いて、止まってください。"
@@ -97,16 +99,19 @@ if [ "$ROUND" -gt "$MAX_ROUNDS" ]; then
   echo "レビューの上限（$MAX_ROUNDS 回）に達しました。残っている指摘と、採らなかった理由を PR 本文に書いて、止まってください。続きは人が判断します。"
   exit 0
 fi
-RDIR="$STATE/round-$ROUND"
-mkdir -p "$RDIR"
-echo "$HEAD_SHA" > "$RDIR/head"
 
-# 結果が出ていれば、走っていないと見なす（pid は、終わったあとで別のプロセスに使い回されうる）。
-running() { [ ! -s "$RDIR/out.json" ] && [ -s "$RDIR/pid" ] && kill -0 "$(cat "$RDIR/pid")" 2>/dev/null; }
+BOSUN="${PM_BOSUN_BIN:-bosun}"
+if ! command -v "$BOSUN" > /dev/null; then
+  echo "bosun が見つかりません。kgplanning/bosun で cargo install --path . を実行するか、PM_BOSUN_BIN で場所を指してください。" >&2
+  exit 2
+fi
 
-if running || [ -s "$RDIR/out.json" ]; then log_call "$ROUND" "合流"; else log_call "$ROUND" "開始"; fi
-
-if ! running && [ ! -s "$RDIR/out.json" ]; then
+# この呼び出しの作業用。回の記録は、レビューが終わってから $STATE/round-<n>/ に書く。
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+# 呼び出し側のコマンドがタイムアウトすると、このスクリプトは止められる。レビューは bosun の側で走り続ける。
+# 呼び直しは、走っているレビューに合流する。止められたことは、ここで残す。
+trap 'log_call "$ROUND" "中断"; exit 143' TERM INT
 
 OUTPUT_FORMAT="$(cat <<'EOF'
 出力は、次の 3 つの区切り行をこの順に、行頭から単独の行として必ず含めてください。
@@ -129,11 +134,10 @@ if [ "$TIER" = "B" ]; then
   TIER_NOTE="- このレビューは 1 回だけで、再レビューはありません。直さないと壊れるもの、仕様や規約に反するものを要修正として確実に拾うことに集中してください。実装者が直すのは要修正だけです。推奨と任意は、後で読む人に役立つものに絞ってください。"
 fi
 
-RESUME_ARGS=()
+# 2 回目からは、bosun が同じジョブのセッションを再開する。プロンプトは、前回からの差分だけを頼む。
 if [ "$ROUND" -gt 1 ]; then
   PREV_HEAD="$(cat "$STATE/round-$LAST/head")"
-  RESUME_ARGS=(--resume "$(cat "$STATE/session_id")")
-  cat > "$RDIR/prompt.md" <<EOF
+  cat > "$WORK/prompt.md" <<EOF
 修正が入りました（PR の先頭は $HEAD_SHA）。前回の指摘が解消したかと、新しい差分（git diff $PREV_HEAD..HEAD）だけを見てください。
 採らなかった指摘と理由は、PR の本文（gh pr view $PR）に書いてあります。理由が妥当なら、同じ指摘を繰り返さないでください。
 コードを直さない、質問で止まらない、は前回と同じです。件数は、この時点で残っているものを数えてください。
@@ -141,7 +145,7 @@ if [ "$ROUND" -gt 1 ]; then
 $OUTPUT_FORMAT
 EOF
 else
-cat > "$RDIR/prompt.md" <<EOF
+cat > "$WORK/prompt.md" <<EOF
 PR #$PR をレビューしてください（${ISSUE:+Issue #$ISSUE、}base は $BASE）。実装者とは別の目で見るクロスレビューです。
 このプロンプトは、実装セッションがスクリプトから送っています。人は見ていないので、質問で止まらずに最後まで進めてください。
 
@@ -164,43 +168,97 @@ $OUTPUT_FORMAT
 EOF
 fi
 
-# 呼び出し側のコマンドがタイムアウトで殺されても、レビューは走り切らせる。呼び直しは下の待ちに合流する。
 # --restricted は settings ファイルを読まない。読むと auto モードの分類器が、許可リストに無いコマンドを通す（実運用で pnpm exec が走った）。
 # Bash は restricted で消えるので --tools で戻し、許可は --allowedTools だけにする。読めるのは作業ツリーと、auto-memory のディレクトリだけ。
 # pnpm は検査のコマンドだけを許す。丸ごと許すと、exec と dlx で任意のコマンドが通る。
+# -p と、出力の形と、セッションの再開の指定は、bosun が足す。
 MEMORY_DIR="${PM_CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}/$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)" | sed 's#/#-#g')/memory"
 ADD_DIR_ARGS=(); [ -d "$MEMORY_DIR" ] && ADD_DIR_ARGS=(--add-dir "$MEMORY_DIR")
-CLAUDE_ARGS=(-p "${RESUME_ARGS[@]}" --model "$MODEL" --output-format json --permission-prompts none
+CLAUDE_ARGS=(--model "$MODEL" --permission-prompts none
   --restricted --tools "Bash,Read,Grep,Glob" "${ADD_DIR_ARGS[@]}"
   --allowedTools "Read Grep Glob Bash(git diff *) Bash(git log *) Bash(git show *) Bash(git status *) Bash(gh issue view *) Bash(gh pr view *) Bash(gh pr diff *) Bash(pnpm test) Bash(pnpm test *) Bash(pnpm typecheck) Bash(pnpm typecheck *) Bash(pnpm knip) Bash(pnpm knip *) Bash(pnpm turbo run *)"
   --disallowedTools "Edit Write NotebookEdit")
-{
-  echo '#!/usr/bin/env bash'
-  printf 'echo $$ > %q\n' "$RDIR/pid"
-  # トークンは実行のときにファイルから読む。run.sh には値を書かない。
-  printf '[ -s %q ] && export CLAUDE_CODE_OAUTH_TOKEN="$(cat %q)"\n' "$TOKEN_FILE" "$TOKEN_FILE"
-  printf 'claude'; printf ' %q' "${CLAUDE_ARGS[@]}"
-  printf ' < %q > %q 2> %q\n' "$RDIR/prompt.md" "$RDIR/out.json.tmp" "$RDIR/err.log"
-  printf 'mv %q %q\n' "$RDIR/out.json.tmp" "$RDIR/out.json"
-} > "$RDIR/run.sh"
-setsid bash "$RDIR/run.sh" < /dev/null > /dev/null 2>&1 &
-for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$RDIR/pid" ] && break; sleep 0.1; done
-fi
 
-while running; do sleep 1; done
-if [ "$(jq -r 'if .is_error == false and (.result | type) == "string" then "ok" else "ng" end' "$RDIR/out.json" 2>/dev/null)" != "ok" ]; then
+# ジョブの鍵は PR とランクごとに決める。ランクを変えたら別のジョブになり、bosun が内容の違いで断ることがない。
+# 依頼の鍵は PR の先頭ごとに決める。同じ先頭の呼び直しは、bosun が走っているレビューに合流させる。
+# 作業ツリーを書き換えないので、worktree を作らずに、この作業ツリーで動かす。
+bosun_args() { # $1 依頼の鍵, $2 プロンプトのファイル
+  local arg
+  printf '%s\0' run "$REPO#$PR" --kind review --agent claude --rank "$TIER" --in-place \
+    --job-key "claude-review:$REPO#$PR:rank-$TIER" --key "$1" --prompt-file "$2"
+  for arg in "${CLAUDE_ARGS[@]}"; do printf '%s\0' "--agent-arg=$arg"; done
+}
+
+# トークンは環境変数で渡す。bosun は、呼んだ側の環境変数を claude まで受け継ぐ。ファイルには書かない。
+[ -s "$TOKEN_FILE" ] && export CLAUDE_CODE_OAUTH_TOKEN="$(cat "$TOKEN_FILE")"
+
+# レビューされなかったことを伝えて終わる。$1 は、分かっている理由の文。
+fail_without_review() {
   {
-    echo "claude がエラーで終わりました。レビューは行われていません。"
-    jq -r '.result // empty' "$RDIR/out.json" 2>/dev/null || true
-    [ -s "$RDIR/err.log" ] && tail -5 "$RDIR/err.log"
+    echo "$1 レビューは行われていません。"
+    [ -s "$WORK/error-detail" ] && cat "$WORK/error-detail"
     echo "もう一度呼ぶと、この回をやり直します。続けて失敗するなら、レビューなしで止まり、PR 本文にそのことを書いてください。"
   } >&2
-  rm -f "$RDIR/pid" "$RDIR/out.json"
   exit 1
+}
+
+# bosun は、claude の終了コードだけで成功と失敗を分ける。終了コードが 0 でも、claude が結果の行でエラーを報告していることがある。
+# その結果を bosun は済みのものとして返し続けるので、やり直すときは、依頼の鍵を替える。
+# 鍵は、エラーだった attempt の番号から決める。呼び直すたびに同じ順でたどるので、どこまで進んだかを覚えておかなくてよい。
+KEY="$HEAD_SHA"
+REVIEWED=0
+for _ in 1 2 3 4 5; do
+  ARGS=(); while IFS= read -r -d '' arg; do ARGS+=("$arg"); done < <(bosun_args "$KEY" "$WORK/prompt.md")
+  rc=0; "$BOSUN" "${ARGS[@]}" > "$WORK/bosun.out" 2> "$WORK/bosun.err" || rc=$?
+  REQUEST="$(sed -n 's/^request: //p' "$WORK/bosun.out" | head -1)"
+  ATTEMPT="$(sed -n 's/^attempt: //p' "$WORK/bosun.out" | head -1)"
+  LOG="$(sed -n 's/^log: //p' "$WORK/bosun.out" | head -1)"
+  if [ -z "$LOG" ]; then
+    # bosun が attempt を始めなかった。別の先頭のレビューが走っている、引数が違う、などである。
+    cat "$WORK/bosun.out" "$WORK/bosun.err" > "$WORK/error-detail"
+    fail_without_review "bosun がレビューを始めませんでした。"
+  fi
+  # 結果の行は、claude の出力のログにある。JSON として読めない行は飛ばす。
+  jq -cR 'fromjson? | select(type == "object" and .type == "result")' "$LOG" | tail -1 > "$WORK/out.json"
+  if [ "$rc" -eq 0 ] && [ "$(jq -r 'if .is_error == false and (.result | type) == "string" then "ok" else "ng" end' "$WORK/out.json" 2>/dev/null)" = "ok" ]; then
+    REVIEWED=1
+    break
+  fi
+  if [ "$rc" -eq 0 ] && [ "$REQUEST" = "already-finished" ] && [ -n "$ATTEMPT" ]; then
+    # 前の呼び出しで伝えたエラーである。依頼の鍵を替えて、やり直す。
+    KEY="$HEAD_SHA.retry-after-$ATTEMPT"
+    continue
+  fi
+  {
+    jq -r '.result // empty' "$WORK/out.json" 2>/dev/null || true
+    [ -s "$(dirname "$LOG")/stderr.log" ] && tail -5 "$(dirname "$LOG")/stderr.log"
+  } > "$WORK/error-detail"
+  fail_without_review "claude がエラーで終わりました。"
+done
+if [ "$REVIEWED" -ne 1 ]; then
+  : > "$WORK/error-detail"
+  fail_without_review "claude のエラーが続きました。"
 fi
 
+# 回の記録を書く。途中で止まったら done が無いので、次の呼び出しが bosun から結果を受け取って書き直す。
+RDIR="$STATE/round-$ROUND"
+rm -rf "$RDIR"
+mkdir -p "$RDIR"
+echo "$HEAD_SHA" > "$RDIR/head"
+cp "$WORK/prompt.md" "$RDIR/prompt.md"
+cp "$WORK/out.json" "$RDIR/out.json"
+{
+  echo '#!/usr/bin/env bash'
+  echo '# このレビューを起動したコマンドの記録。claude-review.sh は、同じ引数で bosun を呼んだ。'
+  echo '# 対照のレビューでは、モデルとジョブの鍵を替えて流す（MODELS.md）。'
+  # トークンは実行のときにファイルから読む。run.sh には値を書かない。
+  printf '[ -s %q ] && export CLAUDE_CODE_OAUTH_TOKEN="$(cat %q)"\n' "$TOKEN_FILE" "$TOKEN_FILE"
+  printf '%q' "$BOSUN"
+  while IFS= read -r -d '' arg; do printf ' %q' "$arg"; done < <(bosun_args "$KEY" "$RDIR/prompt.md")
+  printf '\n'
+} > "$RDIR/run.sh"
+
 jq -r .result "$RDIR/out.json" > "$RDIR/result.md"
-jq -r .session_id "$RDIR/out.json" > "$STATE/session_id"
 section() { # $1 区切りの名前。次の区切りの手前までを出す。
   awk -v name="<<<$1>>>" '$0 == name { on = 1; next } /^<<<[A-Z_]+>>>$/ { on = 0 } on' "$RDIR/result.md"
 }
@@ -220,5 +278,12 @@ fi
 } > "$RDIR/entry.md"
 "$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$RDIR/entry.md"
 touch "$RDIR/done"
+
+# この呼び出しがレビューを始めたのか、前の呼び出しが始めたレビューの結果を受け取ったのかを残す。
+case "$REQUEST" in
+  started) log_call "$ROUND" "開始" ;;
+  joined | already-finished) log_call "$ROUND" "合流" ;;
+  *) log_call "$ROUND" "不明（$REQUEST）" ;;
+esac
 
 print_fix_request "$RDIR"
