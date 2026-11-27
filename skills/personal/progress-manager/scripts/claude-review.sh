@@ -179,15 +179,20 @@ CLAUDE_ARGS=(--model "$MODEL" --permission-prompts none
   --allowedTools "Read Grep Glob Bash(git diff *) Bash(git log *) Bash(git show *) Bash(git status *) Bash(gh issue view *) Bash(gh pr view *) Bash(gh pr diff *) Bash(pnpm test) Bash(pnpm test *) Bash(pnpm typecheck) Bash(pnpm typecheck *) Bash(pnpm knip) Bash(pnpm knip *) Bash(pnpm turbo run *)"
   --disallowedTools "Edit Write NotebookEdit")
 
-# ジョブの鍵は PR とランクごとに決める。ランクを変えたら別のジョブになり、bosun が内容の違いで断ることがない。
-# 依頼の鍵は PR の先頭ごとに決める。同じ先頭の呼び直しは、bosun が走っているレビューに合流させる。
+# ジョブの鍵は PR ごとに決める。ランクやモデルを変えても同じジョブで、同じセッションを続ける。
+# bosun は、すでにあるジョブと内容の違う依頼を断る。ランクは回ごとに変わりうるので、bosun には渡さず、回の記録に残す。
 # 作業ツリーを書き換えないので、worktree を作らずに、この作業ツリーで動かす。
 bosun_args() { # $1 依頼の鍵, $2 プロンプトのファイル
   local arg
-  printf '%s\0' run "$REPO#$PR" --kind review --agent claude --rank "$TIER" --in-place \
-    --job-key "claude-review:$REPO#$PR:rank-$TIER" --key "$1" --prompt-file "$2"
+  printf '%s\0' run "$REPO#$PR" --kind review --agent claude --in-place \
+    --job-key "claude-review:$REPO#$PR" --key "$1" --prompt-file "$2"
   for arg in "${CLAUDE_ARGS[@]}"; do printf '%s\0' "--agent-arg=$arg"; done
 }
+
+# 依頼の鍵は、PR の先頭と、ランクと、モデルから決める。同じ指定の呼び直しは、bosun が走っているレビューに合流させる。
+# ランクやモデルを変えた呼び直しは、別の依頼になり、合流しない。
+# 合流した呼び出しが残す記録（モデル、コマンド）が、実際に走ったレビューのものと食い違わないようにするためである。
+REQUEST_KEY="$HEAD_SHA:rank-$TIER:$MODEL"
 
 # トークンは環境変数で渡す。bosun は、呼んだ側の環境変数を claude まで受け継ぐ。ファイルには書かない。
 [ -s "$TOKEN_FILE" ] && export CLAUDE_CODE_OAUTH_TOKEN="$(cat "$TOKEN_FILE")"
@@ -199,34 +204,35 @@ fail_without_review() {
     [ -s "$WORK/error-detail" ] && cat "$WORK/error-detail"
     echo "もう一度呼ぶと、この回をやり直します。続けて失敗するなら、レビューなしで止まり、PR 本文にそのことを書いてください。"
   } >&2
+  log_call "$ROUND" "失敗"
   exit 1
 }
 
 # bosun は、claude の終了コードだけで成功と失敗を分ける。終了コードが 0 でも、claude が結果の行でエラーを報告していることがある。
 # その結果を bosun は済みのものとして返し続けるので、やり直すときは、依頼の鍵を替える。
 # 鍵は、エラーだった attempt の番号から決める。呼び直すたびに同じ順でたどるので、どこまで進んだかを覚えておかなくてよい。
-KEY="$HEAD_SHA"
-REVIEWED=0
-for _ in 1 2 3 4 5; do
+# たどる先の attempt は、たどる前の attempt より後に始まっている。番号は増えていくので、たどり終わる。
+# 1 回の呼び出しが始めるレビューは、多くても 1 つである。エラーなら、そこで伝えて終わる。
+KEY="$REQUEST_KEY"
+while :; do
   ARGS=(); while IFS= read -r -d '' arg; do ARGS+=("$arg"); done < <(bosun_args "$KEY" "$WORK/prompt.md")
   rc=0; "$BOSUN" "${ARGS[@]}" > "$WORK/bosun.out" 2> "$WORK/bosun.err" || rc=$?
   REQUEST="$(sed -n 's/^request: //p' "$WORK/bosun.out" | head -1)"
   ATTEMPT="$(sed -n 's/^attempt: //p' "$WORK/bosun.out" | head -1)"
   LOG="$(sed -n 's/^log: //p' "$WORK/bosun.out" | head -1)"
   if [ -z "$LOG" ]; then
-    # bosun が attempt を始めなかった。別の先頭のレビューが走っている、引数が違う、などである。
+    # bosun が attempt を始めなかった。別の先頭や、別の指定のレビューが走っている、などである。
     cat "$WORK/bosun.out" "$WORK/bosun.err" > "$WORK/error-detail"
     fail_without_review "bosun がレビューを始めませんでした。"
   fi
   # 結果の行は、claude の出力のログにある。JSON として読めない行は飛ばす。
   jq -cR 'fromjson? | select(type == "object" and .type == "result")' "$LOG" | tail -1 > "$WORK/out.json"
   if [ "$rc" -eq 0 ] && [ "$(jq -r 'if .is_error == false and (.result | type) == "string" then "ok" else "ng" end' "$WORK/out.json" 2>/dev/null)" = "ok" ]; then
-    REVIEWED=1
     break
   fi
   if [ "$rc" -eq 0 ] && [ "$REQUEST" = "already-finished" ] && [ -n "$ATTEMPT" ]; then
     # 前の呼び出しで伝えたエラーである。依頼の鍵を替えて、やり直す。
-    KEY="$HEAD_SHA.retry-after-$ATTEMPT"
+    KEY="$REQUEST_KEY.retry-after-$ATTEMPT"
     continue
   fi
   {
@@ -235,18 +241,17 @@ for _ in 1 2 3 4 5; do
   } > "$WORK/error-detail"
   fail_without_review "claude がエラーで終わりました。"
 done
-if [ "$REVIEWED" -ne 1 ]; then
-  : > "$WORK/error-detail"
-  fail_without_review "claude のエラーが続きました。"
-fi
 
-# 回の記録を書く。途中で止まったら done が無いので、次の呼び出しが bosun から結果を受け取って書き直す。
+# 回の記録を書く。書きかけの記録を、回の場所に置かない。
+# 同じ回の呼び出しが重なっても、回の場所にあるのは、そろった記録だけになる。
+# 途中で止まると、回の場所には何も置かれない。次の呼び出しが、bosun から結果を受け取って書き直す。
 RDIR="$STATE/round-$ROUND"
-rm -rf "$RDIR"
-mkdir -p "$RDIR"
-echo "$HEAD_SHA" > "$RDIR/head"
-cp "$WORK/prompt.md" "$RDIR/prompt.md"
-cp "$WORK/out.json" "$RDIR/out.json"
+DRAFT="$(mktemp -d "$STATE/.round-$ROUND.XXXXXX")"
+trap 'rm -rf "$WORK" "$DRAFT"' EXIT
+echo "$HEAD_SHA" > "$DRAFT/head"
+# プロンプトは、bosun が attempt に渡したものを写す。
+cp "$(dirname "$LOG")/prompt.md" "$DRAFT/prompt.md"
+cp "$WORK/out.json" "$DRAFT/out.json"
 {
   echo '#!/usr/bin/env bash'
   echo '# このレビューを起動したコマンドの記録。claude-review.sh は、同じ引数で bosun を呼んだ。'
@@ -256,28 +261,37 @@ cp "$WORK/out.json" "$RDIR/out.json"
   printf '%q' "$BOSUN"
   while IFS= read -r -d '' arg; do printf ' %q' "$arg"; done < <(bosun_args "$KEY" "$RDIR/prompt.md")
   printf '\n'
-} > "$RDIR/run.sh"
+} > "$DRAFT/run.sh"
 
-jq -r .result "$RDIR/out.json" > "$RDIR/result.md"
+jq -r .result "$DRAFT/out.json" > "$DRAFT/result.md"
 section() { # $1 区切りの名前。次の区切りの手前までを出す。
-  awk -v name="<<<$1>>>" '$0 == name { on = 1; next } /^<<<[A-Z_]+>>>$/ { on = 0 } on' "$RDIR/result.md"
+  awk -v name="<<<$1>>>" '$0 == name { on = 1; next } /^<<<[A-Z_]+>>>$/ { on = 0 } on' "$DRAFT/result.md"
 }
-section FIX_REQUEST > "$RDIR/fix-request.md"
+section FIX_REQUEST > "$DRAFT/fix-request.md"
 # PR 本文はリポを読める人すべてに見える。決めた 3 種の行だけを通す。
-section PUBLIC_SUMMARY | { grep -E '^(判定|件数|申し送り)[:：]' || true; } > "$RDIR/public.md"
-section INTERNAL_NOTES > "$RDIR/internal.md"
-if [ ! -s "$RDIR/fix-request.md" ] || [ ! -s "$RDIR/public.md" ]; then
+section PUBLIC_SUMMARY | { grep -E '^(判定|件数|申し送り)[:：]' || true; } > "$DRAFT/public.md"
+section INTERNAL_NOTES > "$DRAFT/internal.md"
+if [ ! -s "$DRAFT/fix-request.md" ] || [ ! -s "$DRAFT/public.md" ]; then
   echo "レビューの出力に区切り行がありません。全文を修正依頼として返します。" >&2
-  cp "$RDIR/result.md" "$RDIR/fix-request.md"
-  echo "要約を読み取れませんでした。修正依頼の全文は実装セッションに渡してあります。" > "$RDIR/public.md"
+  cp "$DRAFT/result.md" "$DRAFT/fix-request.md"
+  echo "要約を読み取れませんでした。修正依頼の全文は実装セッションに渡してあります。" > "$DRAFT/public.md"
 fi
 
 {
   echo "- $ROUND 回目（$(date +%Y-%m-%d)、$MODEL、ランク $TIER、${HEAD_SHA:0:7}）"
-  sed -e '/^[[:space:]]*$/d' -e 's/^/  - /' "$RDIR/public.md"
-} > "$RDIR/entry.md"
-"$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$RDIR/entry.md"
-touch "$RDIR/done"
+  sed -e '/^[[:space:]]*$/d' -e 's/^/  - /' "$DRAFT/public.md"
+} > "$DRAFT/entry.md"
+# PR 本文への記録は、同じ回と先頭なら 1 度しか足されない。呼び出しが重なっても、2 重にならない。
+"$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$DRAFT/entry.md"
+touch "$DRAFT/done"
+
+# そろった記録を、回の場所に置く。置き換えは名前の付け替えで行うので、書きかけが見えることはない。
+# done の無いディレクトリが先にあれば、bosun に載せ替える前のスクリプトの残りなので、消す。
+# 重なった呼び出しが先に置いていれば、そちらを使う。中身は、同じレビューの同じ結果である。
+[ -e "$RDIR/done" ] || rm -rf "$RDIR"
+if ! mv -T "$DRAFT" "$RDIR" 2> /dev/null; then
+  [ -e "$RDIR/done" ] || { echo "回の記録を置けません: $RDIR" >&2; exit 1; }
+fi
 
 # この呼び出しがレビューを始めたのか、前の呼び出しが始めたレビューの結果を受け取ったのかを残す。
 case "$REQUEST" in

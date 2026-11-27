@@ -23,6 +23,8 @@ case "$1 $2" in
       *) cat "$FIX/pr.json" ;;
     esac ;;
   "pr edit")
+    # テストが $FIX/hold-edit を置いている間は、本文を書き換えずに待つ。
+    while [ -e "$FIX/hold-edit" ]; do sleep 0.02; done
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$FIX/body"; shift; done ;;
   "pr list") cat "$FIX/prs.json" ;;
   "issue view") cat "$FIX/issue.json" ;;
@@ -149,8 +151,33 @@ jq -cn --rawfile r "$FIX/claude.result" '{type:"assistant", message:{content:[{t
 jq -cn --rawfile r "$FIX/claude.result" --arg s "$s" \
   '{type:"result", subtype:"success", is_error:false, session_id:$s, result:$r,
     duration_api_ms:1200, total_cost_usd:0.5, num_turns:3, usage:{input_tokens:1, output_tokens:1}}'
+touch "$FIX/claude.done.$n"
 EOF
   chmod +x "$T/bin/claude"
+}
+
+wait_for_file() { # $1 できるのを待つファイル
+  local n=0
+  until [ -e "$1" ]; do
+    n=$((n+1)); [ "$n" -lt 500 ] || { echo "    NG: $1 ができない"; return 1; }
+    sleep 0.02
+  done
+}
+
+# 呼び出しを、止められるように裏で始める。pid を CALLER に入れる。
+# timeout は自分のプロセスグループを作り、止められると、グループごと止める。コマンドのタイムアウトで止められた場面にあたる。
+start_call() { # 引数は claude-review.sh に渡す
+  (cd "$T/repo" && exec timeout 60 "$HERE/claude-review.sh" "$@" > /dev/null 2>&1) &
+  CALLER=$!
+}
+stop_call() { kill -TERM "$CALLER"; wait "$CALLER" 2>/dev/null || true; }
+
+# レビューが始まってから（claude のスタブが呼ばれてから）、呼び出しを止める。
+# 待ち時間で止めると、レビューが始まる前に止まっても気づけない。
+call_and_stop_after_review_starts() { # 引数は claude-review.sh に渡す
+  CLAUDE_STUB_SLEEP="${CLAUDE_STUB_SLEEP:-2}" start_call "$@"
+  wait_for_file "$FIX/claude.calls"
+  stop_call
 }
 
 # PR の head と同じコミットを HEAD に持つ作業ツリーを作る。
@@ -230,8 +257,7 @@ test_review_same_head_returns_previous_result_without_new_review() {
 test_review_survives_caller_being_killed_midway() {
   stub_claude; init_repo_and_pr
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
-  # timeout はプロセスグループごと殺す。呼び出し側のコマンドがタイムアウトした場面にあたる。
-  (cd "$T/repo" && CLAUDE_STUB_SLEEP=2 timeout 0.5 "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
+  call_and_stop_after_review_starts 34
   out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
   assert_contains "$out" "design.md の図が古い" "呼び直すと、走っていたレビューの結果が得られる"
   assert_eq 1 "$(cat "$FIX/claude.calls")" "claude は 1 回しか呼ばれない"
@@ -308,6 +334,8 @@ EOF
   case "$(cat "$FIX/body")" in *"回目（"*) echo "    NG: PR 本文に記録が入っている"; return 1 ;; esac
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
   assert_eq 2 "$(cat "$FIX/claude.calls")" "呼び直すと、もう一度 claude を試す"
+  assert_eq "1 回目 失敗
+1 回目 失敗" "$(cut -f2- "$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log" | tr '\t' ' ')" "レビューにならなかった呼び出しも残る"
 }
 
 test_review_error_reported_with_exit_code_0_is_retried_on_the_next_call() {
@@ -319,7 +347,7 @@ test_review_error_reported_with_exit_code_0_is_retried_on_the_next_call() {
 n=$(( $(cat "$FIX/claude.calls" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FIX/claude.calls"
 cat > /dev/null
 jq -cn '{type:"system", subtype:"init", session_id:"sess-x"}'
-if [ "$n" -le 2 ]; then
+if [ "$n" -le 7 ]; then
   jq -cn '{type:"result", is_error:true, session_id:"sess-x", usage:{}, result:"API Error: overloaded"}'
 else
   jq -cn --rawfile r "$FIX/claude.result" '{type:"result", is_error:false, session_id:"sess-x", usage:{}, result:$r}'
@@ -331,21 +359,24 @@ EOF
   assert_contains "$err" "API Error: overloaded" "claude のエラーの文面を伝える"
   assert_contains "$err" "レビューは行われていません" "レビューされていないことを明示する"
   case "$(cat "$FIX/body")" in *"回目（"*) echo "    NG: PR 本文に記録が入っている"; return 1 ;; esac
-  rc=0; (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || rc=$?
-  assert_eq 1 "$rc" "2 度目もエラーなら、終了コード 1"
-  assert_eq 2 "$(cat "$FIX/claude.calls")" "呼び直すと、済みのエラーを返さずに、もう一度 claude を試す"
+  # エラーが何度続いても、呼び直すたびに 1 回ずつ試す。済みのエラーをたどるだけで終わらない。
+  for n in 2 3 4 5 6 7; do
+    rc=0; (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || rc=$?
+    assert_eq 1 "$rc" "$n 度目もエラーなら、終了コード 1"
+    assert_eq "$n" "$(cat "$FIX/claude.calls")" "$n 度目の呼び出しは、済みのエラーを返さずに、もう一度 claude を試す"
+  done
   out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
-  assert_contains "$out" "design.md の図が古い" "3 度目で通れば、修正依頼が出る"
-  assert_eq 3 "$(cat "$FIX/claude.calls")" "エラーだった回を飛ばして、1 回だけ claude を呼ぶ"
+  assert_contains "$out" "design.md の図が古い" "通れば、修正依頼が出る"
+  assert_eq 8 "$(cat "$FIX/claude.calls")" "エラーだった回を飛ばして、1 回だけ claude を呼ぶ"
   assert_contains "$(cat "$FIX/body")" "- 1 回目（" "エラーだった呼び出しは、回に数えない"
   out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
-  assert_eq 3 "$(cat "$FIX/claude.calls")" "済みの先頭を呼び直しても、claude は呼ばない"
+  assert_eq 8 "$(cat "$FIX/claude.calls")" "済みの先頭を呼び直しても、claude は呼ばない"
 }
 
 test_review_does_not_start_while_the_review_of_the_previous_head_is_running() {
   stub_claude; init_repo_and_pr
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
-  (cd "$T/repo" && CLAUDE_STUB_SLEEP=3 timeout 0.5 "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
+  CLAUDE_STUB_SLEEP=3 call_and_stop_after_review_starts 34
   new_commit "pushed while the review is running"
   rc=0; err="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1 >/dev/null)" || rc=$?
   assert_eq 1 "$rc" "終了コードは 1"
@@ -353,6 +384,60 @@ test_review_does_not_start_while_the_review_of_the_previous_head_is_running() {
   assert_contains "$err" "別の見張り役が動いている" "bosun の理由を伝える"
   assert_eq 1 "$(cat "$FIX/claude.calls")" "claude は、前の先頭の 1 回しか呼ばれない"
   case "$(cat "$FIX/body")" in *"回目（"*) echo "    NG: PR 本文に記録が入っている"; return 1 ;; esac
+}
+
+test_review_puts_a_round_record_in_place_only_when_it_is_complete() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  r="$PM_STATE_DIR/reviews/acme--shop/pr-34/round-1"
+  # PR 本文の更新で待たせて、記録を書いている途中の呼び出しを作る。
+  touch "$FIX/hold-edit"
+  start_call 34
+  wait_for_file "$FIX/claude.done.1"
+  n=0; until grep -q '^gh pr edit' "$FIX/gh.log" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 500 ] || { echo "    NG: PR 本文の更新まで進まない"; return 1; }; sleep 0.02; done
+  [ ! -e "$r" ] || { echo "    NG: 書きかけの記録が、回の場所に置かれている: $(ls "$r" | tr '\n' ' ')"; return 1; }
+  stop_call
+  rm "$FIX/hold-edit"
+  [ ! -e "$r/done" ] || { echo "    NG: 途中で止まったのに、done が付いている"; return 1; }
+  # 呼び直すと、bosun から結果を受け取って、記録をそろえる。
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
+  assert_contains "$out" "design.md の図が古い" "呼び直すと、修正依頼が出る"
+  assert_eq 1 "$(cat "$FIX/claude.calls")" "claude は 1 回しか呼ばれない"
+  assert_eq "done entry.md fix-request.md head internal.md out.json prompt.md public.md result.md run.sh" \
+    "$(ls "$r" | tr '\n' ' ' | sed 's/ $//')" "回の記録がそろっている"
+  assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
+  assert_eq "" "$(find "$PM_STATE_DIR/reviews/acme--shop/pr-34" -maxdepth 1 -name '.round-*')" "書きかけの記録を残さない"
+}
+
+test_review_keeps_the_same_session_when_the_rank_changes_between_rounds() {
+  stub_claude; init_repo_and_pr; issue_with_tier B
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" -t B 34 > /dev/null)
+  new_commit "fix"
+  (cd "$T/repo" && "$HERE/claude-review.sh" -t A 34 > /dev/null)
+  assert_contains "$(cat "$FIX/claude.args.2")" "--resume sess-1" "ランクを変えても、同じ PR のセッションを続ける"
+  assert_contains "$(cat "$FIX/claude.args.2")" "--model claude-opus-5-5" "モデルは、新しいランクのものにする"
+  assert_contains "$(cat "$FIX/body")" "- 2 回目（" "2 回目として記録する"
+}
+
+test_review_call_with_another_model_is_a_different_request_and_does_not_join() {
+  # 合流すると、記録するモデルやコマンドが、実際に走ったレビューのものと食い違う。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  call_and_stop_after_review_starts -m sonnet 34
+  rc=0; err="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>&1 >/dev/null)" || rc=$?
+  assert_eq 1 "$rc" "別のモデルの呼び出しは、走っているレビューに合流しない"
+  assert_contains "$err" "bosun がレビューを始めませんでした" "始めなかったことを伝える"
+  wait_for_file "$FIX/claude.done.1"
+  # 先のレビューが終わってから呼び直すと、頼んだモデルでレビューする。
+  n=0; until out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"; do n=$((n+1)); [ "$n" -lt 100 ] || { echo "    NG: 先のレビューが終わっても始まらない"; return 1; }; sleep 0.05; done
+  assert_contains "$out" "design.md の図が古い" "修正依頼が出る"
+  assert_eq 2 "$(cat "$FIX/claude.calls")" "頼んだモデルで、もう一度 claude を呼ぶ"
+  assert_contains "$(cat "$FIX/claude.args.2")" "--model claude-opus-5-5" "頼んだモデルで呼ぶ"
+  r="$PM_STATE_DIR/reviews/acme--shop/pr-34/round-1"
+  assert_contains "$(cat "$FIX/body")" "、claude-opus-5-5、" "PR 本文のモデルは、実際にレビューしたモデルである"
+  assert_contains "$(cat "$r/run.sh")" "--agent-arg=claude-opus-5-5" "記録するコマンドも、実際にレビューしたモデルである"
+  assert_eq "$(cat "$FIX/claude.stdin.2")" "$(cat "$r/prompt.md")" "記録するプロンプトは、実際に渡したものである"
 }
 
 test_review_tells_how_to_install_bosun_when_it_is_missing() {
@@ -482,7 +567,7 @@ test_review_recorded_command_can_be_rerun_with_another_model_and_job_key() {
   C="$R/contrast-fable"
   mkdir -p "$C"
   sed 's/PR #34 をレビューしてください/PR #34 を対照としてレビューしてください/' "$R/prompt.md" > "$C/prompt.md"
-  sed -e 's/--agent-arg=claude-opus-5-5/--agent-arg=fable/' -e 's|--job-key [^ ]*|--job-key contrast-fable-pr-34|' -e "s#$R/#$C/#g" "$R/run.sh" > "$C/run.sh"
+  sed -e 's/--agent-arg=claude-opus-5-5/--agent-arg=fable/' -e 's|--job-key [^ ]*|--job-key contrast-fable--acme--shop--pr-34|' -e "s#$R/#$C/#g" "$R/run.sh" > "$C/run.sh"
   (cd "$T/repo" && bash "$C/run.sh") > "$C/bosun.out"
   assert_contains "$(cat "$C/bosun.out")" "request: started" "別のジョブとして、新しく始まる"
   assert_contains "$(cat "$FIX/claude.args.2")" "--model fable" "替えたモデルで claude を呼ぶ"
@@ -497,7 +582,7 @@ test_review_recorded_command_can_be_rerun_with_another_model_and_job_key() {
 test_review_logs_each_call_as_interrupted_joined_or_reshown() {
   stub_claude; init_repo_and_pr
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
-  (cd "$T/repo" && CLAUDE_STUB_SLEEP=2 timeout 0.5 "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
+  call_and_stop_after_review_starts 34
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
   log="$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log"
