@@ -69,8 +69,21 @@ print_fix_request() { # $1 回のディレクトリ
 }
 
 # 記録は、呼び出しの結果が分かってから書く。時刻は、呼び出しを始めた時刻にする。
+# 4 つ目の欄は、依頼の鍵である。レビューを頼む前に終わった呼び出しでは、空になる。
+# 回の記録の request-key と同じ鍵の行が、その回に記録したレビューの呼び出しである。
 CALLED_AT="$(date +%Y-%m-%dT%H:%M:%S)"
-log_call() { printf '%s\t%s 回目\t%s\n' "$CALLED_AT" "$1" "$2" >> "$STATE/calls.log"; }
+KEY=""
+log_call() { printf '%s\t%s 回目\t%s\t%s\n' "$CALLED_AT" "$1" "$2" "$KEY" >> "$STATE/calls.log"; }
+
+# 回の記録を、PR 本文に書く。同じ回と先頭の記録は、1 度しか足されない。
+# pr-review-log.sh は、本文の全体を読んでから書き換える。読んでから書くまでの間に別の呼び出しが書くと、あとから書いた側が、先の記録を消す。
+# ロックを握って、1 つずつ行う。
+log_round_to_pr_body() { # $1 回のディレクトリ
+  (
+    flock 8
+    "$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$1/entry.md"
+  ) 8> "$STATE/pr-body.lock"
+}
 
 LOCAL_HEAD="$(git rev-parse HEAD)"
 if [ "$LOCAL_HEAD" != "$HEAD_SHA" ]; then
@@ -82,10 +95,13 @@ fi
 # done の無いディレクトリは、記録の途中で止まったものか、bosun に載せ替える前のスクリプトの残りなので、数えない。
 LAST="$(find "$STATE" -mindepth 2 -maxdepth 2 -path '*/round-*/done' | sed 's#.*/round-\([0-9]*\)/done#\1#' | sort -n | tail -1)"
 # 回の記録は、回の場所に置いてから、PR 本文に書く。その間に止められた呼び出しがあれば、ここで書く。
-# PR 本文に書くのは、回の場所に置いた記録だけである。同じ回と先頭の記録は、1 度しか足されない。
-if [ -n "$LAST" ] && [ -s "$STATE/round-$LAST/entry.md" ]; then
-  "$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$STATE/round-$LAST/entry.md"
-fi
+# PR 本文に書くのは、回の場所に置いた記録だけである。
+# 最新の回だけでなく、置いてある回をすべて確かめる。本文は手でも書き換えられるので、途中の回が消えていることがある。
+for n in $(seq 1 "${LAST:-0}"); do
+  if [ -e "$STATE/round-$n/done" ] && [ -s "$STATE/round-$n/entry.md" ]; then
+    log_round_to_pr_body "$STATE/round-$n"
+  fi
+done
 if [ -n "$LAST" ] && [ "$(cat "$STATE/round-$LAST/head")" = "$HEAD_SHA" ]; then
   echo "（この先頭 ${HEAD_SHA:0:7} は $LAST 回目でレビュー済みです。前の修正依頼をもう一度出します。）" >&2
   log_call "$LAST" "済みの再表示"
@@ -316,7 +332,7 @@ flock -u 9
 
 # PR 本文には、回の場所に置いた記録を書く。回の記録、PR 本文、返す修正依頼が、同じレビューを指す。
 # ここで止められても、次の呼び出しが書く。
-"$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$RDIR/entry.md"
+log_round_to_pr_body "$RDIR"
 
 # この呼び出しがレビューを始めたのか、前の呼び出しが始めたレビューの結果を受け取ったのかを残す。
 case "$REQUEST" in

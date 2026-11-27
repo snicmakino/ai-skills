@@ -168,8 +168,9 @@ wait_for_file() { # $1 できるのを待つファイル
 
 # 呼び出しを、止められるように裏で始める。pid を CALLER に入れる。
 # timeout は自分のプロセスグループを作り、止められると、グループごと止める。コマンドのタイムアウトで止められた場面にあたる。
+# 出力は $T/call.out に残る。
 start_call() { # 引数は claude-review.sh に渡す
-  (cd "$T/repo" && exec timeout 60 "$HERE/claude-review.sh" "$@" > /dev/null 2>&1) &
+  (cd "$T/repo" && exec timeout 60 "$HERE/claude-review.sh" "$@" > "$T/call.out" 2> /dev/null) &
   CALLER=$!
 }
 stop_call() { kill -TERM "$CALLER"; wait "$CALLER" 2>/dev/null || true; }
@@ -337,7 +338,7 @@ EOF
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || true
   assert_eq 2 "$(cat "$FIX/claude.calls")" "呼び直すと、もう一度 claude を試す"
   assert_eq "1 回目 失敗
-1 回目 失敗" "$(cut -f2- "$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log" | tr '\t' ' ')" "レビューにならなかった呼び出しも残る"
+1 回目 失敗" "$(cut -f2,3 "$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log" | tr '\t' ' ')" "レビューにならなかった呼び出しも残る"
 }
 
 test_review_error_reported_with_exit_code_0_is_retried_on_the_next_call() {
@@ -462,7 +463,10 @@ test_review_shows_the_recorded_round_when_another_request_recorded_it_first() {
   first="$(cd "$T/repo" && "$HERE/claude-review.sh" -m sonnet 34 2>/dev/null)"
   assert_contains "$first" "SONNET の指摘" "sonnet の呼び直しは、sonnet の結果を記録して返す"
   # opus の呼び出しは、レビューが終わると、記録した回（sonnet）を返す。
-  wait "$CALLER" 2>/dev/null || true
+  rc=0; wait "$CALLER" || rc=$?
+  assert_eq 0 "$rc" "opus の呼び出しは、エラーにならない"
+  assert_contains "$(cat "$T/call.out")" "SONNET の指摘" "opus の呼び出し自身に、記録した回の修正依頼を返す"
+  case "$(cat "$T/call.out")" in *"OPUS の指摘"*) echo "    NG: 記録していないレビューの修正依頼を返している"; return 1 ;; esac
   assert_eq 2 "$(cat "$FIX/claude.calls")" "レビューは、依頼ごとに 1 回ずつ走っている"
   second="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
   assert_contains "$second" "SONNET の指摘" "opus の依頼を呼び直しても、記録した回の修正依頼を返す"
@@ -471,6 +475,13 @@ test_review_shows_the_recorded_round_when_another_request_recorded_it_first() {
   assert_contains "$(cat "$r/run.sh")" "--agent-arg=sonnet" "記録するコマンドも、同じレビューのものである"
   assert_contains "$(cat "$FIX/body")" "、sonnet、" "PR 本文も、同じレビューのものである"
   assert_contains "$(cat "$FIX/body")" "判定: マージ可" "PR 本文の要約も、同じレビューのものである"
+  # calls.log の行は、依頼の鍵を持つ。回の記録の request-key と同じ鍵の行が、記録したレビューの呼び出しである。
+  log="$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log"
+  key="$(cat "$r/request-key")"
+  assert_contains "$key" ":sonnet:" "回の記録は、sonnet の依頼のものである"
+  assert_eq "中断
+合流" "$(awk -F '\t' -v k="$key" '$4 == k { print $3 }' "$log")" "記録したレビューの呼び出しを、鍵で見分けられる"
+  assert_eq "開始" "$(awk -F '\t' -v k="$key" '$4 != k && $3 == "開始" { print $3 }' "$log")" "記録しなかったレビューの開始は、別の鍵で残る"
   assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
   assert_eq "" "$(find "$PM_STATE_DIR/reviews/acme--shop/pr-34" -maxdepth 1 -name '.round-*')" "使わなかった下書きを残さない"
 }
@@ -496,6 +507,41 @@ test_review_does_not_reuse_a_round_that_another_head_recorded_meanwhile() {
   out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
   assert_contains "$out" "design.md の図が古い" "呼び直すと、修正依頼が出る"
   assert_contains "$(cat "$FIX/body")" "- 2 回目（" "次の回として記録する"
+}
+
+test_review_restores_every_round_missing_from_the_pr_body() {
+  # PR 本文は、全体を読んでから書き換える。遅れた書き込みや手での編集で、途中の回の記録が消えることがある。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  cp "$FIX/body" "$T/body-after-round-1"
+  for n in 2 3; do new_commit "fix $n"; (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null); done
+  cp "$T/body-after-round-1" "$FIX/body"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
+  assert_eq "- 1 回目（
+- 2 回目（
+- 3 回目（" "$(grep -o '^- [0-9]* 回目（' "$FIX/body")" "消えていた回を、すべて書き直す"
+}
+
+test_review_updates_the_pr_body_one_call_at_a_time() {
+  # 本文を読んでから書くまでの間に、別の呼び出しが本文を読むと、あとから書いた側が、先の記録を消す。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  body_reads() { grep -c '^gh pr view .*-q .body' "$FIX/gh.log" 2>/dev/null || true; }
+  pr_reads() { grep -c '^gh pr view .*--json number' "$FIX/gh.log" 2>/dev/null || true; }
+  touch "$FIX/hold-edit"
+  start_call 34
+  wait_for_gh_call "pr edit"
+  first="$CALLER"
+  reads_before="$(body_reads)"; calls_before="$(pr_reads)"
+  # 2 つ目の呼び出しが始まったことを確かめてから、本文を読んでいないことを確かめる。
+  start_call 34
+  n=0; until [ "$(pr_reads)" -gt "$calls_before" ]; do n=$((n+1)); [ "$n" -lt 500 ] || { echo "    NG: 2 つ目の呼び出しが始まらない"; return 1; }; sleep 0.02; done
+  sleep 0.5
+  assert_eq "$reads_before" "$(body_reads)" "先の呼び出しが書き終わるまで、本文を読まない"
+  rm "$FIX/hold-edit"
+  wait "$first" 2>/dev/null || true; wait "$CALLER" 2>/dev/null || true
+  assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
 }
 
 test_review_call_with_other_arguments_for_claude_is_a_different_request() {
@@ -695,7 +741,7 @@ test_review_logs_each_call_as_interrupted_joined_or_reshown() {
   log="$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log"
   assert_eq "1 回目 中断
 1 回目 合流
-1 回目 済みの再表示" "$(cut -f2- "$log" | tr '\t' ' ')" "呼び出しごとに、回と種類が 1 行ずつ残る"
+1 回目 済みの再表示" "$(cut -f2,3 "$log" | tr '\t' ' ')" "呼び出しごとに、回と種類が 1 行ずつ残る"
   assert_eq 3 "$(cut -f1 "$log" | grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}')" "各行の先頭は時刻"
 }
 
@@ -705,7 +751,7 @@ test_review_logs_a_call_that_ran_to_the_end_as_started() {
   before="$(date +%s)"
   (cd "$T/repo" && CLAUDE_STUB_SLEEP=3 "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
   log="$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log"
-  assert_eq "1 回目 開始" "$(cut -f2- "$log" | tr '\t' ' ')" "最後まで待った呼び出しは、開始として残る"
+  assert_eq "1 回目 開始" "$(cut -f2,3 "$log" | tr '\t' ' ')" "最後まで待った呼び出しは、開始として残る"
   # 記録はレビューが終わってから書くが、時刻は呼び出しを始めた時刻にする。レビューの開始の時刻として使えるようにするためである。
   logged="$(date -d "$(cut -f1 "$log")" +%s)"
   [ $(( logged - before )) -le 1 ] || { echo "    NG: 時刻が、呼び出しを始めた時刻でない（$(( logged - before )) 秒あと）"; return 1; }
@@ -765,11 +811,11 @@ test_review_logs_calls_that_end_without_a_review() {
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
   log="$PM_STATE_DIR/reviews/acme--shop/pr-34/calls.log"
   assert_eq "1 回目 開始
-2 回目 再レビューなし" "$(cut -f2- "$log" | tr '\t' ' ')" "再レビューなしで終わる呼び出しも残る"
+2 回目 再レビューなし" "$(cut -f2,3 "$log" | tr '\t' ' ')" "再レビューなしで終わる呼び出しも残る"
   issue_with_tier A; rm -rf "$PM_STATE_DIR/reviews/acme--shop/pr-34"
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
   for n in 2 3 4; do new_commit "fix $n"; (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null); done
-  assert_eq "4 回目 上限" "$(tail -1 "$log" | cut -f2- | tr '\t' ' ')" "上限で終わる呼び出しも残る"
+  assert_eq "4 回目 上限" "$(tail -1 "$log" | cut -f2,3 | tr '\t' ' ')" "上限で終わる呼び出しも残る"
 }
 
 test_review_runs_claude_restricted_so_only_the_allow_list_applies() {
