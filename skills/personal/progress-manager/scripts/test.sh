@@ -132,6 +132,37 @@ test_log_appends_to_block_in_body_edited_on_web_with_crlf() {
   assert_eq "- 2 回目（2026-01-02、fable、段 A、def5678）" "$(tr -d '\r' < "$FIX/body" | grep -B1 'review:end' | head -1)" "2 回目は、既存のブロックの末尾に入る"
 }
 
+test_log_inserts_an_earlier_round_before_the_later_rounds() {
+  # 途中の回の記録が本文から消えていて、あとから書き直す場面。status.sh は、ブロックの最後の記録を最新とみなす。
+  printf '概要です。\n\n## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: 要修正の解消後にマージ可\n- 3 回目（2026-01-03、opus、ランク A、ccccccc）\n  - 判定: 人の判断待ち\n  - 件数: 判断が要る 1、要修正 0、推奨 0、任意 0\n<!-- progress-manager:review:end -->\n\nCloses #12\n' > "$FIX/body"
+  printf -- '- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n' > "$T/entry.md"
+  "$HERE/pr-review-log.sh" 34 "$T/entry.md"
+  expected='概要です。
+
+## レビューの経過
+<!-- progress-manager:review:start -->
+- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）
+  - 判定: 要修正の解消後にマージ可
+- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）
+  - 判定: マージ可
+- 3 回目（2026-01-03、opus、ランク A、ccccccc）
+  - 判定: 人の判断待ち
+  - 件数: 判断が要る 1、要修正 0、推奨 0、任意 0
+<!-- progress-manager:review:end -->
+
+Closes #12'
+  assert_eq "$expected" "$(cat "$FIX/body")" "番号の小さい回は、番号の大きい回の前に入れる"
+}
+
+test_log_appends_a_later_round_after_the_earlier_rounds() {
+  printf '## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: マージ可\n- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n<!-- progress-manager:review:end -->\n' > "$FIX/body"
+  printf -- '- 10 回目（2026-01-10、opus、ランク A、ddddddd）\n  - 判定: マージ可\n' > "$T/entry.md"
+  "$HERE/pr-review-log.sh" 34 "$T/entry.md"
+  assert_eq "- 1 回目（
+- 2 回目（
+- 10 回目（" "$(grep -o '^- [0-9]* 回目（' "$FIX/body")" "番号は、数として比べる"
+}
+
 # --- claude-review.sh --------------------------------------------------------
 
 # claude のスタブ。引数と stdin を控え、$FIX/claude.result を result にした出力を返す。
@@ -516,11 +547,18 @@ test_review_restores_every_round_missing_from_the_pr_body() {
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
   cp "$FIX/body" "$T/body-after-round-1"
   for n in 2 3; do new_commit "fix $n"; (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null); done
+  cp "$FIX/body" "$T/body-after-round-3"
   cp "$T/body-after-round-1" "$FIX/body"
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
   assert_eq "- 1 回目（
 - 2 回目（
 - 3 回目（" "$(grep -o '^- [0-9]* 回目（' "$FIX/body")" "消えていた回を、すべて書き直す"
+  # 途中の回だけが消えていた場合も、番号の順に戻す。status.sh は、最後の記録を最新とみなす。
+  awk '/^- 2 回目（/ { skip = 1; next } /^- [0-9]+ 回目（/ { skip = 0 } /^<!-- progress-manager:review:end -->/ { skip = 0 } !skip' "$T/body-after-round-3" > "$FIX/body"
+  assert_eq "- 1 回目（
+- 3 回目（" "$(grep -o '^- [0-9]* 回目（' "$FIX/body")" "テストの前提: 2 回目だけが消えている"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
+  assert_eq "$(cat "$T/body-after-round-3")" "$(cat "$FIX/body")" "途中の回を、元の位置に書き直す"
 }
 
 test_review_updates_the_pr_body_one_call_at_a_time() {

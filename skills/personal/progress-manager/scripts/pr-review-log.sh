@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # PR 本文の「レビューの経過」のブロックに、1 回ぶんの記録を足す。本文の編集は通知が飛ばない。
+# 記録は、回の番号の順に並べる。番号の大きい回がすでにあれば、その前に入れる。status.sh は、最後の記録を最新とみなす。
 # 依存: gh（認証済み）、awk。
 set -euo pipefail
 
@@ -32,18 +33,24 @@ if [ -n "$ROUND_KEY" ] && [ -n "$SHA_KEY" ] &&
   exit 0
 fi
 
-awk -v start="$START" -v end="$END" -v entry="$ENTRY" '
+# 足す記録の、回の番号。先頭の行が「- <n> 回目」の形でなければ、空になる。そのときは、ブロックの最後に足す。
+ROUND_NUMBER="$(head -1 "$ENTRY" | sed -n 's/^- \([0-9][0-9]*\) 回目.*/\1/p')"
+
+awk -v start="$START" -v end="$END" -v entry="$ENTRY" -v round="$ROUND_NUMBER" '
   function emit_entry(   line) { while ((getline line < entry) > 0) print line; close(entry) }
   function emit_block() { print "## レビューの経過"; print start; emit_entry(); print end }
   { lines[NR] = $0 }
   END {
-    has_block = 0; closes = 0
+    has_block = 0; closes = 0; in_block = 0; insert_at = 0
     for (i = 1; i <= NR; i++) {
-      if (lines[i] == end) has_block = 1
+      if (lines[i] == start) in_block = 1
+      # ブロックの中で、足す回より番号の大きい最初の記録の前に入れる。番号は、数として比べる。
+      if (in_block && !insert_at && round != "" && lines[i] ~ /^- [0-9]+ 回目/ && substr(lines[i], 3) + 0 > round + 0) insert_at = i
+      if (lines[i] == end) { has_block = 1; in_block = 0; if (!insert_at) insert_at = i }
       if (!closes && lines[i] ~ /^(Closes|Fixes|Resolves) #[0-9]+/) closes = i
     }
     for (i = 1; i <= NR; i++) {
-      if (has_block && lines[i] == end) emit_entry()
+      if (has_block && i == insert_at) emit_entry()
       if (!has_block && i == closes) { emit_block(); print "" }
       print lines[i]
     }

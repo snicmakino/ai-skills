@@ -186,7 +186,7 @@ bosun は、worktree を作らずに、コマンドを流した作業ツリー�
 
 同じ条件にするために、次の 4 つを守る（1 回目の対照が、管理セッションのメモリへの書き込みで汚染して無効になった学び）。
 
-- PR 本文は、実装者が 1 回目の結果と採否を書き足している。編集履歴（GraphQL の `pullRequest.userContentEdits` の `diff`）から、その回に記録したレビューを始めた呼び出しの時刻より前の版を取り出し（`calls.log` の、最後の欄が `$R/request-key` と同じ行のうち、最初の「開始」か「中断」の行）、作業ツリーに置いて、`$C/prompt.md` の「PR の本文（gh pr view N）」をその版を読む文に差し替える。`run.sh` の許可の一覧（`--agent-arg=` で渡している `--allowedTools` の値）からは `Bash(gh pr view *)` を外す
+- PR 本文は、実装者が 1 回目の結果と採否を書き足している。編集履歴（GraphQL の `pullRequest.userContentEdits` の `diff`）から、その回に記録したレビューを始めた呼び出しの時刻より前の版を取り出し（`calls.log` の、最後の欄が `$R/request-key` と同じ「開始」か「中断」の行のうち、時刻がいちばん早い行。行は呼び出しが終わった順に並ぶので、ファイルの中の順では選ばない）、作業ツリーに置いて、`$C/prompt.md` の「PR の本文（gh pr view N）」をその版を読む文に差し替える。`run.sh` の許可の一覧（`--agent-arg=` で渡している `--allowedTools` の値）からは `Bash(gh pr view *)` を外す
 - メモリは `--add-dir` で読まれる。管理セッションは、対照が終わるまで、そのレビューの結果をメモリに書かない。開始のあとにメモリが変わっていたら（`find -newermt`）、開始の前の状態に戻した写しを作り、`--add-dir` をその写しに替える
 - 入れ子の claude の版を確かめる（`claude --version`。Opus 5.5 は 2.1.280 以上が要る）
 - 終わったら、セッションの記録（`~/.claude/projects/<cwd を - 区切り>/<session_id>.jsonl`）の `tool_use` と `tool_result` で、読んだファイルと、拒否された操作を確かめる
