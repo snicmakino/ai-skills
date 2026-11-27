@@ -3,7 +3,7 @@
 # PR のブランチを checkout した作業ツリーで呼ぶ。修正依頼を stdout に出し、公開の要約を PR 本文に記録する。
 # レビューの起動、終わるまでの待ち、呼び直しの合流、セッションの再開は、bosun に任せる（kgplanning/bosun の docs/decisions/0009）。
 # このスクリプトが持つのは、プロンプトの組み立て、レビューランクと回数の決まり、結果の記録である。
-# 依存: bosun、claude（認証済み）、gh（認証済み）、jq、git、awk。
+# 依存: bosun、claude（認証済み）、gh（認証済み）、jq、git、awk、flock、sha256sum。
 set -euo pipefail
 
 usage() {
@@ -81,6 +81,11 @@ fi
 # 終わった回の記録は、$STATE/round-<n>/ にある。記録は回が終わったときに書き、done を最後に置く。
 # done の無いディレクトリは、記録の途中で止まったものか、bosun に載せ替える前のスクリプトの残りなので、数えない。
 LAST="$(find "$STATE" -mindepth 2 -maxdepth 2 -path '*/round-*/done' | sed 's#.*/round-\([0-9]*\)/done#\1#' | sort -n | tail -1)"
+# 回の記録は、回の場所に置いてから、PR 本文に書く。その間に止められた呼び出しがあれば、ここで書く。
+# PR 本文に書くのは、回の場所に置いた記録だけである。同じ回と先頭の記録は、1 度しか足されない。
+if [ -n "$LAST" ] && [ -s "$STATE/round-$LAST/entry.md" ]; then
+  "$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$STATE/round-$LAST/entry.md"
+fi
 if [ -n "$LAST" ] && [ "$(cat "$STATE/round-$LAST/head")" = "$HEAD_SHA" ]; then
   echo "（この先頭 ${HEAD_SHA:0:7} は $LAST 回目でレビュー済みです。前の修正依頼をもう一度出します。）" >&2
   log_call "$LAST" "済みの再表示"
@@ -189,10 +194,12 @@ bosun_args() { # $1 依頼の鍵, $2 プロンプトのファイル
   for arg in "${CLAUDE_ARGS[@]}"; do printf '%s\0' "--agent-arg=$arg"; done
 }
 
-# 依頼の鍵は、PR の先頭と、ランクと、モデルから決める。同じ指定の呼び直しは、bosun が走っているレビューに合流させる。
-# ランクやモデルを変えた呼び直しは、別の依頼になり、合流しない。
-# 合流した呼び出しが残す記録（モデル、コマンド）が、実際に走ったレビューのものと食い違わないようにするためである。
-REQUEST_KEY="$HEAD_SHA:rank-$TIER:$MODEL"
+# 依頼の鍵は、PR の先頭と、このレビューに渡すもの（ランク、claude への指定、プロンプト）から決める。
+# 同じ指定の呼び直しは、bosun が走っているレビューに合流させる。どれかを変えた呼び直しは、別の依頼になり、合流しない。
+# 合流した呼び出しが残す記録（モデル、コマンド、プロンプト）が、実際に走ったレビューのものと食い違わないようにするためである。
+# ランクとモデルは、bosun の記録を読むときに見分けられるように、そのまま入れる。
+REQUEST_DIGEST="$({ printf '%s\0' "$TIER" "${CLAUDE_ARGS[@]}"; cat "$WORK/prompt.md"; } | sha256sum | cut -c1-16)"
+REQUEST_KEY="$HEAD_SHA:rank-$TIER:$MODEL:$REQUEST_DIGEST"
 
 # トークンは環境変数で渡す。bosun は、呼んだ側の環境変数を claude まで受け継ぐ。ファイルには書かない。
 [ -s "$TOKEN_FILE" ] && export CLAUDE_CODE_OAUTH_TOKEN="$(cat "$TOKEN_FILE")"
@@ -242,13 +249,14 @@ while :; do
   fail_without_review "claude がエラーで終わりました。"
 done
 
-# 回の記録を書く。書きかけの記録を、回の場所に置かない。
-# 同じ回の呼び出しが重なっても、回の場所にあるのは、そろった記録だけになる。
+# 回の記録を書く。下書きの場所でそろえてから、回の場所に置く。書きかけの記録を、回の場所に置かない。
 # 途中で止まると、回の場所には何も置かれない。次の呼び出しが、bosun から結果を受け取って書き直す。
 RDIR="$STATE/round-$ROUND"
 DRAFT="$(mktemp -d "$STATE/.round-$ROUND.XXXXXX")"
 trap 'rm -rf "$WORK" "$DRAFT"' EXIT
 echo "$HEAD_SHA" > "$DRAFT/head"
+# どの依頼のレビューかを残す。回を先に記録した依頼と、同じかどうかを見分けるのに使う。
+echo "$KEY" > "$DRAFT/request-key"
 # プロンプトは、bosun が attempt に渡したものを写す。
 cp "$(dirname "$LOG")/prompt.md" "$DRAFT/prompt.md"
 cp "$WORK/out.json" "$DRAFT/out.json"
@@ -281,17 +289,34 @@ fi
   echo "- $ROUND 回目（$(date +%Y-%m-%d)、$MODEL、ランク $TIER、${HEAD_SHA:0:7}）"
   sed -e '/^[[:space:]]*$/d' -e 's/^/  - /' "$DRAFT/public.md"
 } > "$DRAFT/entry.md"
-# PR 本文への記録は、同じ回と先頭なら 1 度しか足されない。呼び出しが重なっても、2 重にならない。
-"$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$DRAFT/entry.md"
 touch "$DRAFT/done"
 
-# そろった記録を、回の場所に置く。置き換えは名前の付け替えで行うので、書きかけが見えることはない。
-# done の無いディレクトリが先にあれば、bosun に載せ替える前のスクリプトの残りなので、消す。
-# 重なった呼び出しが先に置いていれば、そちらを使う。中身は、同じレビューの同じ結果である。
-[ -e "$RDIR/done" ] || rm -rf "$RDIR"
-if ! mv -T "$DRAFT" "$RDIR" 2> /dev/null; then
-  [ -e "$RDIR/done" ] || { echo "回の記録を置けません: $RDIR" >&2; exit 1; }
+# そろった記録を、回の場所に置く。確かめてから置くまでを、ロックを握って行う。
+# 握らないと、確かめたあとで別の呼び出しが置いた記録を、消してしまう順序がある。
+# 回の場所に置いた記録は、あとから消さない。回の記録は、先に置いた依頼のものである。
+exec 9> "$STATE/record.lock"
+flock 9
+if [ -e "$RDIR/done" ]; then
+  if [ "$(cat "$RDIR/head")" != "$HEAD_SHA" ]; then
+    # 待っている間に、別の先頭のレビューが、この番号の回を記録した。その記録は、この先頭のものではない。
+    # このレビューは、回の番号と、前回からの差分の頼み方が、いまの記録と合わない。記録せずに終わる。
+    flock -u 9
+    : > "$WORK/error-detail"
+    fail_without_review "$ROUND 回目は、別の先頭のレビューが、先に記録しています。"
+  fi
+  if [ "$(cat "$RDIR/request-key" 2> /dev/null)" != "$KEY" ]; then
+    echo "（この回は、指定の違う別の依頼が、先にレビューを記録しています。記録されている修正依頼を出します。）" >&2
+  fi
+else
+  # done の無いディレクトリは、bosun に載せ替える前のスクリプトの残りである。
+  rm -rf "$RDIR"
+  mv "$DRAFT" "$RDIR"
 fi
+flock -u 9
+
+# PR 本文には、回の場所に置いた記録を書く。回の記録、PR 本文、返す修正依頼が、同じレビューを指す。
+# ここで止められても、次の呼び出しが書く。
+"$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$RDIR/entry.md"
 
 # この呼び出しがレビューを始めたのか、前の呼び出しが始めたレビューの結果を受け取ったのかを残す。
 case "$REQUEST" in

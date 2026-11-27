@@ -147,8 +147,10 @@ s="sess-$n"; prev=""
 for a in "$@"; do [ "$prev" = "--resume" ] && s="$a"; prev="$a"; done
 jq -cn --arg s "$s" '{type:"system", subtype:"init", session_id:$s}'
 [ -n "${CLAUDE_STUB_SLEEP:-}" ] && sleep "$CLAUDE_STUB_SLEEP"
-jq -cn --rawfile r "$FIX/claude.result" '{type:"assistant", message:{content:[{type:"text", text:$r}]}}'
-jq -cn --rawfile r "$FIX/claude.result" --arg s "$s" \
+# $FIX/claude.result.<呼び出しの番号> があれば、その呼び出しだけ、そちらを返す。
+r="$FIX/claude.result"; [ -e "$r.$n" ] && r="$r.$n"
+jq -cn --rawfile r "$r" '{type:"assistant", message:{content:[{type:"text", text:$r}]}}'
+jq -cn --rawfile r "$r" --arg s "$s" \
   '{type:"result", subtype:"success", is_error:false, session_id:$s, result:$r,
     duration_api_ms:1200, total_cost_usd:0.5, num_turns:3, usage:{input_tokens:1, output_tokens:1}}'
 touch "$FIX/claude.done.$n"
@@ -386,27 +388,132 @@ test_review_does_not_start_while_the_review_of_the_previous_head_is_running() {
   case "$(cat "$FIX/body")" in *"回目（"*) echo "    NG: PR 本文に記録が入っている"; return 1 ;; esac
 }
 
+wait_for_gh_call() { # $1 待つ gh の呼び出しの先頭
+  local n=0
+  until grep -q "^gh $1" "$FIX/gh.log" 2>/dev/null; do
+    n=$((n+1)); [ "$n" -lt 500 ] || { echo "    NG: gh $1 まで進まない"; return 1; }
+    sleep 0.02
+  done
+}
+
+RECORD_FILES="done entry.md fix-request.md head internal.md out.json prompt.md public.md request-key result.md run.sh"
+
 test_review_puts_a_round_record_in_place_only_when_it_is_complete() {
   stub_claude; init_repo_and_pr
   echo "$REVIEW_RESULT" > "$FIX/claude.result"
   r="$PM_STATE_DIR/reviews/acme--shop/pr-34/round-1"
-  # PR 本文の更新で待たせて、記録を書いている途中の呼び出しを作る。
+  touch "$FIX/hold-edit"
+  CLAUDE_STUB_SLEEP=1 start_call 34
+  wait_for_file "$FIX/claude.calls"
+  [ ! -e "$r" ] || { echo "    NG: レビューが終わる前に、回の場所に記録がある"; return 1; }
+  # 記録は、そろえて回の場所に置いてから、PR 本文に書く。
+  wait_for_gh_call "pr edit"
+  assert_eq "$RECORD_FILES" "$(ls "$r" | tr '\n' ' ' | sed 's/ $//')" "PR 本文に書く時点で、回の記録がそろっている"
+  stop_call; rm "$FIX/hold-edit"
+  assert_eq "" "$(find "$PM_STATE_DIR/reviews/acme--shop/pr-34" -maxdepth 1 -name '.round-*')" "書きかけの記録を残さない"
+}
+
+test_review_writes_the_pr_body_later_when_a_call_stopped_after_recording_the_round() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  # 回の記録を置いたあと、PR 本文に書く前に止められた呼び出しを作る。
+  touch "$FIX/hold-edit"
+  start_call -m sonnet 34
+  wait_for_gh_call "pr edit"
+  stop_call; rm "$FIX/hold-edit"
+  case "$(cat "$FIX/body")" in *"回目（"*) echo "    NG: 止められたのに、PR 本文に記録がある"; return 1 ;; esac
+  # 別のモデルで呼び直しても、記録した回のレビューを返し、同じレビューを PR 本文に書く。
+  out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
+  assert_contains "$out" "design.md の図が古い" "記録した回の修正依頼を返す"
+  assert_eq 1 "$(cat "$FIX/claude.calls")" "レビューし直さない"
+  assert_contains "$(cat "$FIX/body")" "- 1 回目（" "PR 本文に、記録した回を書く"
+  assert_contains "$(cat "$FIX/body")" "、sonnet、" "PR 本文のモデルは、記録した回のレビューのものである"
+  assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
+}
+
+test_review_writes_a_missing_round_to_the_pr_body_before_starting_the_next_round() {
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
   touch "$FIX/hold-edit"
   start_call 34
+  wait_for_gh_call "pr edit"
+  stop_call; rm "$FIX/hold-edit"
+  new_commit "fix review findings"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_eq "- 1 回目（
+- 2 回目（" "$(grep -o '^- [0-9]* 回目（' "$FIX/body")" "抜けていた 1 回目を書いてから、2 回目を書く"
+}
+
+test_review_shows_the_recorded_round_when_another_request_recorded_it_first() {
+  # 同じ先頭に、指定の違う 2 つの依頼がレビューを走らせた場面。回の記録は、先に置いたほうである。
+  stub_claude; init_repo_and_pr
+  printf '<<<FIX_REQUEST>>>\nSONNET の指摘\n<<<PUBLIC_SUMMARY>>>\n判定: マージ可\n' > "$FIX/claude.result.1"
+  printf '<<<FIX_REQUEST>>>\nOPUS の指摘\n<<<PUBLIC_SUMMARY>>>\n判定: マージ不可\n' > "$FIX/claude.result.2"
+  # sonnet のレビューは終わるが、呼んだ側は記録の前に止められている。
+  CLAUDE_STUB_SLEEP=1 call_and_stop_after_review_starts -m sonnet 34
   wait_for_file "$FIX/claude.done.1"
-  n=0; until grep -q '^gh pr edit' "$FIX/gh.log" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 500 ] || { echo "    NG: PR 本文の更新まで進まない"; return 1; }; sleep 0.02; done
-  [ ! -e "$r" ] || { echo "    NG: 書きかけの記録が、回の場所に置かれている: $(ls "$r" | tr '\n' ' ')"; return 1; }
-  stop_call
-  rm "$FIX/hold-edit"
-  [ ! -e "$r/done" ] || { echo "    NG: 途中で止まったのに、done が付いている"; return 1; }
-  # 呼び直すと、bosun から結果を受け取って、記録をそろえる。
+  # opus の依頼がレビューを始める。sonnet の見張り役が終わるまでは断られるので、始まるまで呼び直す。
+  n=0; until [ "$(cat "$FIX/claude.calls")" = 2 ]; do
+    n=$((n+1)); [ "$n" -lt 100 ] || { echo "    NG: opus のレビューが始まらない"; return 1; }
+    CLAUDE_STUB_SLEEP=2 start_call 34; sleep 0.3
+    [ "$(cat "$FIX/claude.calls")" = 2 ] || stop_call
+  done
+  # opus のレビューが走っている間に、sonnet の呼び直しが、先に回を記録する。
+  first="$(cd "$T/repo" && "$HERE/claude-review.sh" -m sonnet 34 2>/dev/null)"
+  assert_contains "$first" "SONNET の指摘" "sonnet の呼び直しは、sonnet の結果を記録して返す"
+  # opus の呼び出しは、レビューが終わると、記録した回（sonnet）を返す。
+  wait "$CALLER" 2>/dev/null || true
+  assert_eq 2 "$(cat "$FIX/claude.calls")" "レビューは、依頼ごとに 1 回ずつ走っている"
+  second="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
+  assert_contains "$second" "SONNET の指摘" "opus の依頼を呼び直しても、記録した回の修正依頼を返す"
+  r="$PM_STATE_DIR/reviews/acme--shop/pr-34/round-1"
+  assert_contains "$(cat "$r/fix-request.md")" "SONNET の指摘" "回の記録は、先に置いたレビューのものである"
+  assert_contains "$(cat "$r/run.sh")" "--agent-arg=sonnet" "記録するコマンドも、同じレビューのものである"
+  assert_contains "$(cat "$FIX/body")" "、sonnet、" "PR 本文も、同じレビューのものである"
+  assert_contains "$(cat "$FIX/body")" "判定: マージ可" "PR 本文の要約も、同じレビューのものである"
+  assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
+  assert_eq "" "$(find "$PM_STATE_DIR/reviews/acme--shop/pr-34" -maxdepth 1 -name '.round-*')" "使わなかった下書きを残さない"
+}
+
+test_review_does_not_reuse_a_round_that_another_head_recorded_meanwhile() {
+  # レビューを待っている間に、別の先頭のレビューが、同じ番号の回を記録した場面。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  r="$PM_STATE_DIR/reviews/acme--shop/pr-34/round-1"
+  (cd "$T/repo"; rc=0; CLAUDE_STUB_SLEEP=2 "$HERE/claude-review.sh" 34 > "$T/out" 2> "$T/err" || rc=$?; echo "$rc" > "$T/rc") &
+  wait_for_file "$FIX/claude.calls"
+  mkdir -p "$r"
+  echo "0000000000000000000000000000000000000000" > "$r/head"
+  echo "0000000000000000000000000000000000000000:rank-A:claude-opus-5-5:other" > "$r/request-key"
+  printf -- '- 1 回目（2026-01-01、claude-opus-5-5、ランク A、0000000）\n  - 判定: マージ可\n' > "$r/entry.md"
+  echo "別の先頭の修正依頼" > "$r/fix-request.md"; : > "$r/public.md"; touch "$r/done"
+  wait
+  assert_eq 1 "$(cat "$T/rc")" "終了コードは 1"
+  assert_contains "$(cat "$T/err")" "別の先頭のレビューが、先に記録しています" "回の番号が使われたことを伝える"
+  case "$(cat "$T/out")" in *"別の先頭の修正依頼"*) echo "    NG: 別の先頭の修正依頼を返している"; return 1 ;; esac
+  assert_eq "別の先頭の修正依頼" "$(cat "$r/fix-request.md")" "先に置かれた記録を書き換えない"
+  # 呼び直すと、次の回として、前回からの差分を頼む。
   out="$(cd "$T/repo" && "$HERE/claude-review.sh" 34 2>/dev/null)"
   assert_contains "$out" "design.md の図が古い" "呼び直すと、修正依頼が出る"
-  assert_eq 1 "$(cat "$FIX/claude.calls")" "claude は 1 回しか呼ばれない"
-  assert_eq "done entry.md fix-request.md head internal.md out.json prompt.md public.md result.md run.sh" \
-    "$(ls "$r" | tr '\n' ' ' | sed 's/ $//')" "回の記録がそろっている"
-  assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
-  assert_eq "" "$(find "$PM_STATE_DIR/reviews/acme--shop/pr-34" -maxdepth 1 -name '.round-*')" "書きかけの記録を残さない"
+  assert_contains "$(cat "$FIX/body")" "- 2 回目（" "次の回として記録する"
+}
+
+test_review_call_with_other_arguments_for_claude_is_a_different_request() {
+  # メモリの場所が変わると、claude に渡す --add-dir が変わる。合流すると、記録するコマンドが実際のレビューと食い違う。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  name="$(echo "$T/repo" | sed 's#/#-#g')"
+  mkdir -p "$T/projects-a/$name/memory" "$T/projects-b/$name/memory"
+  PM_CLAUDE_PROJECTS_DIR="$T/projects-a" call_and_stop_after_review_starts 34
+  rc=0; (cd "$T/repo" && PM_CLAUDE_PROJECTS_DIR="$T/projects-b" "$HERE/claude-review.sh" 34 > /dev/null 2>&1) || rc=$?
+  assert_eq 1 "$rc" "claude への指定が違う呼び出しは、走っているレビューに合流しない"
+  wait_for_file "$FIX/claude.done.1"
+  n=0; until (cd "$T/repo" && PM_CLAUDE_PROJECTS_DIR="$T/projects-b" "$HERE/claude-review.sh" 34 > /dev/null 2>&1); do
+    n=$((n+1)); [ "$n" -lt 100 ] || { echo "    NG: 先のレビューが終わっても始まらない"; return 1; }; sleep 0.05
+  done
+  assert_contains "$(cat "$FIX/claude.args.2")" "--add-dir $T/projects-b/$name/memory" "頼んだ指定で claude を呼ぶ"
+  r="$PM_STATE_DIR/reviews/acme--shop/pr-34/round-1"
+  assert_contains "$(cat "$r/run.sh")" "--agent-arg=$T/projects-b/$name/memory" "記録するコマンドは、実際にレビューした指定である"
 }
 
 test_review_keeps_the_same_session_when_the_rank_changes_between_rounds() {
