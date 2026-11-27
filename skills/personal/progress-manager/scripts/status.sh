@@ -11,14 +11,14 @@ usage: status.sh [-R owner/repo] (-e EPIC | -i "N N N-M ...") [-w WORKFLOW] [-b 
   -e  Epic の Issue 番号。sub-issues を 2 段（Story → Task）たどる
   -i  Issue 番号の列挙。範囲（597-624）も可。-e と併用すると追加で見る
   -w  デプロイの workflow ファイル名（例 deploy-staging.yml）。省略時は run を出さない
-  -b  base ブランチ（既定 main）
+  -b  base ブランチ（既定はリポの既定ブランチ）
   -c  open の PR と、その PR の base との競合、base が同じ PR どうしの競合を git merge-tree で確かめる（git fetch を行う）
   -x  一覧から除く Issue 番号（次リリース送りなど）
 EOF
   exit 2
 }
 
-REPO="" EPIC="" ISSUES="" WORKFLOW="" BASE="main" CONFLICTS=0 EXCLUDE=""
+REPO="" EPIC="" ISSUES="" WORKFLOW="" BASE="" CONFLICTS=0 EXCLUDE=""
 while getopts "R:e:i:w:b:cx:h" opt; do
   case "$opt" in
     R) REPO="$OPTARG" ;; e) EPIC="$OPTARG" ;; i) ISSUES="$OPTARG" ;;
@@ -28,6 +28,7 @@ while getopts "R:e:i:w:b:cx:h" opt; do
 done
 [ -z "$EPIC" ] && [ -z "$ISSUES" ] && usage
 [ -z "$REPO" ] && REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+[ -z "$BASE" ] && BASE="$(gh repo view "$REPO" --json defaultBranchRef -q .defaultBranchRef.name)"
 OWNER="${REPO%/*}" NAME="${REPO#*/}"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 

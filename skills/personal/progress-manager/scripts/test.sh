@@ -24,7 +24,11 @@ case "$1 $2" in
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$FIX/body"; shift; done ;;
   "pr list") cat "$FIX/prs.json" ;;
   "issue view") cat "$FIX/issue.json" ;;
-  "repo view") echo "acme/shop" ;;
+  "repo view")
+    case "$*" in
+      *defaultBranchRef*) cat "$FIX/default-branch" 2>/dev/null || echo main ;;
+      *) echo "acme/shop" ;;
+    esac ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 EOF
@@ -544,6 +548,21 @@ test_status_and_log_work_with_old_and_new_rank_names_mixed_in_one_body() {
   printf -- '- 1 回目（2026-01-03、fable、ランク A、abc1234）\n  - 判定: マージ可\n' > "$T/e.md"
   "$HERE/pr-review-log.sh" 34 "$T/e.md"
   assert_eq 1 "$(grep -c '^- 1 回目' "$FIX/body")" "旧称の記録があっても、同じ回と先頭の記録は足さない"
+}
+test_status_base_defaults_to_the_default_branch_of_the_repo() {
+  g() { git -C "$T/work" -c user.name=t -c user.email=t@example.com "$@"; }
+  git init -q --bare -b trunk "$T/origin.git"
+  git init -q -b trunk "$T/work"; g remote add origin "$T/origin.git"
+  echo v0 > "$T/work/a.txt"; g add a.txt; g commit -q -m "trunk の先頭"
+  g switch -q -c release; echo v1 > "$T/work/a.txt"; g commit -q -am "release の先頭"
+  g push -q origin trunk release
+  echo trunk > "$FIX/default-branch"
+  echo '{"number":12,"title":"x","state":"OPEN","stateReason":null,"body":"","assignees":[],"labels":[]}' > "$FIX/issue.json"
+  echo '[]' > "$FIX/prs.json"
+  out="$(cd "$T/work" && "$HERE/status.sh" -R acme/shop -i 12)"
+  assert_contains "$out" "trunk の先頭" "-b が無ければ、リポの既定ブランチの先頭を出す"
+  out="$(cd "$T/work" && "$HERE/status.sh" -R acme/shop -i 12 -b release)"
+  assert_contains "$out" "release の先頭" "-b があれば、そのブランチの先頭を出す"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do run_test "$t"; done
