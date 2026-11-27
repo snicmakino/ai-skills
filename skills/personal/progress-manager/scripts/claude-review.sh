@@ -78,10 +78,14 @@ log_call() { printf '%s\t%s 回目\t%s\t%s\n' "$CALLED_AT" "$1" "$2" "$KEY" >> "
 # 回の記録を、PR 本文に書く。同じ回と先頭の記録は、1 度しか足されない。
 # pr-review-log.sh は、本文の全体を読んでから書き換える。読んでから書くまでの間に別の呼び出しが書くと、あとから書いた側が、先の記録を消す。
 # ロックを握って、1 つずつ行う。
-log_round_to_pr_body() { # $1 回のディレクトリ
+# $2 は、次の回のディレクトリである。渡すと、記録が本文に無いときに、次の回の記録の前に入れる。
+# 渡さなければ、ブロックの最後に足す。ブロックの最後の記録が、最新のレビューとして読まれる。
+log_round_to_pr_body() { # $1 回のディレクトリ, $2 次の回のディレクトリ（省ける）
+  local before=()
+  [ -z "${2:-}" ] || before=(-b "$2/entry.md")
   (
     flock 8
-    "$HERE/pr-review-log.sh" -R "$REPO" "$PR" "$1/entry.md"
+    "$HERE/pr-review-log.sh" -R "$REPO" "${before[@]}" "$PR" "$1/entry.md"
   ) 8> "$STATE/pr-body.lock"
 }
 
@@ -97,9 +101,14 @@ LAST="$(find "$STATE" -mindepth 2 -maxdepth 2 -path '*/round-*/done' | sed 's#.*
 # 回の記録は、回の場所に置いてから、PR 本文に書く。その間に止められた呼び出しがあれば、ここで書く。
 # PR 本文に書くのは、回の場所に置いた記録だけである。
 # 最新の回だけでなく、置いてある回をすべて確かめる。本文は手でも書き換えられるので、途中の回が消えていることがある。
-for n in $(seq 1 "${LAST:-0}"); do
+# 最新の回から、さかのぼって確かめる。消えていた回は、1 つあとの回の記録の前に入れる。
+# 1 つあとの回は、先に確かめてあるので、本文にある。最新の回が消えていれば、ブロックの最後に足す。
+# すでにある記録と、ほかのレビュアーの記録は、動かさない。
+NEXT_ROUND_DIR=""
+for n in $(seq "${LAST:-0}" -1 1); do
   if [ -e "$STATE/round-$n/done" ] && [ -s "$STATE/round-$n/entry.md" ]; then
-    log_round_to_pr_body "$STATE/round-$n"
+    log_round_to_pr_body "$STATE/round-$n" "$NEXT_ROUND_DIR"
+    NEXT_ROUND_DIR="$STATE/round-$n"
   fi
 done
 if [ -n "$LAST" ] && [ "$(cat "$STATE/round-$LAST/head")" = "$HEAD_SHA" ]; then

@@ -132,11 +132,24 @@ test_log_appends_to_block_in_body_edited_on_web_with_crlf() {
   assert_eq "- 2 回目（2026-01-02、fable、段 A、def5678）" "$(tr -d '\r' < "$FIX/body" | grep -B1 'review:end' | head -1)" "2 回目は、既存のブロックの末尾に入る"
 }
 
-test_log_inserts_an_earlier_round_before_the_later_rounds() {
-  # 途中の回の記録が本文から消えていて、あとから書き直す場面。status.sh は、ブロックの最後の記録を最新とみなす。
+# status.sh は、ブロックの最後の記録を、最新のレビューとみなす。
+block_headings() { awk '/^<!-- progress-manager:review:start -->$/ { on = 1; next } /^<!-- progress-manager:review:end -->$/ { on = 0 } on && /^- /' "$FIX/body"; }
+
+test_log_appends_a_round_at_the_end_even_when_the_block_has_a_larger_number() {
+  # 別のレビュアーの古い記録が、大きい番号で残っている場面。新しく書く記録が、最新である。
+  printf '## レビューの経過\n<!-- progress-manager:review:start -->\n- 3 回目（2026-01-03、codex、ランク A、ccccccc）\n  - 判定: マージ可\n<!-- progress-manager:review:end -->\n' > "$FIX/body"
+  printf -- '- 1 回目（2026-02-01、opus、ランク A、ddddddd）\n  - 判定: 人の判断待ち\n' > "$T/entry.md"
+  "$HERE/pr-review-log.sh" 34 "$T/entry.md"
+  assert_eq "- 3 回目（2026-01-03、codex、ランク A、ccccccc）
+- 1 回目（2026-02-01、opus、ランク A、ddddddd）" "$(block_headings)" "新しい記録は、番号に関わらず、最後に足す"
+}
+
+test_log_inserts_a_round_before_the_given_round() {
+  # 途中の回の記録が本文から消えていて、あとから書き直す場面。次の回の記録の前に戻す。
   printf '概要です。\n\n## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: 要修正の解消後にマージ可\n- 3 回目（2026-01-03、opus、ランク A、ccccccc）\n  - 判定: 人の判断待ち\n  - 件数: 判断が要る 1、要修正 0、推奨 0、任意 0\n<!-- progress-manager:review:end -->\n\nCloses #12\n' > "$FIX/body"
   printf -- '- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n' > "$T/entry.md"
-  "$HERE/pr-review-log.sh" 34 "$T/entry.md"
+  printf -- '- 3 回目（2026-01-03、opus、ランク A、ccccccc）\n  - 判定: 人の判断待ち\n' > "$T/next.md"
+  "$HERE/pr-review-log.sh" -b "$T/next.md" 34 "$T/entry.md"
   expected='概要です。
 
 ## レビューの経過
@@ -151,16 +164,36 @@ test_log_inserts_an_earlier_round_before_the_later_rounds() {
 <!-- progress-manager:review:end -->
 
 Closes #12'
-  assert_eq "$expected" "$(cat "$FIX/body")" "番号の小さい回は、番号の大きい回の前に入れる"
+  assert_eq "$expected" "$(cat "$FIX/body")" "指定した回の記録の前に入れる"
 }
 
-test_log_appends_a_later_round_after_the_earlier_rounds() {
-  printf '## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: マージ可\n- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n<!-- progress-manager:review:end -->\n' > "$FIX/body"
-  printf -- '- 10 回目（2026-01-10、opus、ランク A、ddddddd）\n  - 判定: マージ可\n' > "$T/entry.md"
+test_log_appends_a_round_when_the_given_round_is_not_in_the_block() {
+  printf '## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: マージ可\n<!-- progress-manager:review:end -->\n' > "$FIX/body"
+  printf -- '- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n' > "$T/entry.md"
+  printf -- '- 3 回目（2026-01-03、opus、ランク A、ccccccc）\n  - 判定: マージ可\n' > "$T/next.md"
+  "$HERE/pr-review-log.sh" -b "$T/next.md" 34 "$T/entry.md"
+  assert_eq "- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）
+- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）" "$(block_headings)" "指定した回の記録が無ければ、最後に足す"
+}
+
+test_log_does_not_move_a_recorded_round() {
+  printf '## レビューの経過\n<!-- progress-manager:review:start -->\n- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: マージ可\n<!-- progress-manager:review:end -->\n' > "$FIX/body"
+  cp "$FIX/body" "$T/before"
+  printf -- '- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: マージ可\n' > "$T/entry.md"
+  printf -- '- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n' > "$T/next.md"
   "$HERE/pr-review-log.sh" 34 "$T/entry.md"
-  assert_eq "- 1 回目（
-- 2 回目（
-- 10 回目（" "$(grep -o '^- [0-9]* 回目（' "$FIX/body")" "番号は、数として比べる"
+  "$HERE/pr-review-log.sh" -b "$T/next.md" 34 "$T/entry.md"
+  assert_eq "$(cat "$T/before")" "$(cat "$FIX/body")" "すでにある記録は、足さず、動かさない"
+  assert_eq 0 "$(grep -c '^gh pr edit' "$FIX/gh.log" || true)" "本文を書き換えない"
+}
+
+test_log_looks_for_a_recorded_round_only_inside_the_block() {
+  # ブロックの外に、同じ見出しの行がある場面。参考として貼った例や、転載である。
+  printf '例:\n\n```\n- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n```\n\n## レビューの経過\n<!-- progress-manager:review:start -->\n- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）\n  - 判定: マージ可\n<!-- progress-manager:review:end -->\n' > "$FIX/body"
+  printf -- '- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）\n  - 判定: マージ可\n' > "$T/entry.md"
+  "$HERE/pr-review-log.sh" 34 "$T/entry.md"
+  assert_eq "- 1 回目（2026-01-01、opus、ランク A、aaaaaaa）
+- 2 回目（2026-01-02、opus、ランク A、bbbbbbb）" "$(block_headings)" "ブロックに無い記録は、ブロックの外に同じ行があっても足す"
 }
 
 # --- claude-review.sh --------------------------------------------------------
@@ -558,7 +591,7 @@ test_review_restores_every_round_missing_from_the_pr_body() {
   assert_eq "- 1 回目（
 - 3 回目（" "$(grep -o '^- [0-9]* 回目（' "$FIX/body")" "テストの前提: 2 回目だけが消えている"
   (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
-  assert_eq "$(cat "$T/body-after-round-3")" "$(cat "$FIX/body")" "途中の回を、元の位置に書き直す"
+  assert_eq "$(cat "$T/body-after-round-3")" "$(cat "$FIX/body")" "途中の回を、次の回の前に書き直す。最新の回が最後にある"
 }
 
 test_review_updates_the_pr_body_one_call_at_a_time() {
@@ -580,6 +613,28 @@ test_review_updates_the_pr_body_one_call_at_a_time() {
   rm "$FIX/hold-edit"
   wait "$first" 2>/dev/null || true; wait "$CALLER" 2>/dev/null || true
   assert_eq 1 "$(grep -c '回目（' "$FIX/body")" "PR 本文の記録は 1 件"
+}
+
+test_review_keeps_its_round_last_when_the_body_has_a_larger_number_of_another_reviewer() {
+  # PR 本文に、別のレビュアーの古い記録が、大きい番号で残っている場面。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  printf '概要です。\n\n## レビューの経過\n<!-- progress-manager:review:start -->\n- 3 回目（2026-01-03、codex、ランク A、ccccccc）\n  - 判定: マージ可\n  - 件数: 判断が要る 0、要修正 0、推奨 0、任意 0\n<!-- progress-manager:review:end -->\n\nCloses #12\n' > "$FIX/body"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  assert_contains "$(block_headings | tail -1)" "- 1 回目（" "新しいレビューの記録が、ブロックの最後にある"
+  assert_eq 2 "$(block_headings | wc -l | tr -d ' ')" "別のレビュアーの記録は、残す"
+}
+
+test_review_does_not_move_its_round_past_a_newer_record_of_another_reviewer() {
+  # このスクリプトのレビューのあとで、別のレビュアーが記録を足した場面。最新は、別のレビュアーの記録である。
+  stub_claude; init_repo_and_pr
+  echo "$REVIEW_RESULT" > "$FIX/claude.result"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null)
+  printf -- '- 1 回目（2026-02-01、codex、ランク A、eeeeeee）\n  - 判定: 人の判断待ち\n' > "$T/other.md"
+  "$HERE/pr-review-log.sh" 34 "$T/other.md"
+  cp "$FIX/body" "$T/before"
+  (cd "$T/repo" && "$HERE/claude-review.sh" 34 > /dev/null 2>&1)
+  assert_eq "$(cat "$T/before")" "$(cat "$FIX/body")" "済みの回を呼び直しても、記録の並びを変えない"
 }
 
 test_review_call_with_other_arguments_for_claude_is_a_different_request() {
